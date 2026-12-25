@@ -694,6 +694,17 @@ impl Header {
         menu.append(&self.menu_item(&ui, "Paste", "terminal.paste", &popover));
 
         menu.append(&rule());
+        menu.append(&heading("Command"));
+        for (label, command) in [
+            ("Find a Command…", "terminal.find-command"),
+            ("Show Examples…", "terminal.help"),
+            ("Open the Manual", "terminal.manual"),
+            ("Save as Snippet…", "snippet.save"),
+        ] {
+            menu.append(&self.menu_item(&ui, label, command, &popover));
+        }
+
+        menu.append(&rule());
         menu.append(&heading("View"));
         let reading = match config.reading_colors.as_str() {
             READING_GRAY => "Light on Gray",

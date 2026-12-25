@@ -6,44 +6,58 @@
 //! command's output is a block of its own (`gterm_engine`). While a program runs it
 //! has the keyboard; while bash waits, the box has it.
 
+mod blanks;
 mod boxes;
+mod choices;
 mod command_box;
+mod completion;
+mod editor;
+mod finder;
 mod input;
 mod output;
 mod pointer;
+mod rows;
 mod stack;
 #[cfg(test)]
 pub mod tests;
 mod text;
 mod tools;
+mod typing;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
-use gtk::{gdk, glib};
+use gtk::{gdk, gio, glib};
 use sourceview5::prelude::*;
 
-use gterm_core::config::Config;
+use gterm_core::config::{Config, ON};
 use gterm_core::history::{History, Walk};
 use gterm_core::lists::{Ended, Lists};
+use gterm_core::snippets::{self, Snippet};
 use gterm_engine::blocks::{Event, Kind};
 use gterm_engine::keys::{Action, Keys};
 use gterm_engine::pty::FromShell;
 use gterm_engine::session::{Options, Session};
 
+use crate::help::Help;
 use crate::look::Look;
 use command_box::{BOX_LINES, Below};
+use completion::Completion;
+use editor::Editor;
+use finder::Finder;
 use input::Stroke;
 use output::Output;
 pub use output::blocks::What;
 use pointer::Pointer;
 use tools::Tools;
+use typing::Explanation;
 
 /// What a terminal sends for Ctrl+C. The program that gets it ends, or does
 /// what it likes.
@@ -108,16 +122,38 @@ pub struct Shared {
     pub stop_if_one_fails: Cell<bool>,
     /// The newest block is at the top of the list.
     pub newest_on_top: Cell<bool>,
+    /// Show the rest of a command from the history, and say what it does.
+    pub suggests: Cell<bool>,
+    pub explains: Cell<bool>,
+    pub help: Help,
+    pub snippets: RefCell<Vec<Snippet>>,
+    /// None keeps them in memory only.
+    snippets_file: Option<PathBuf>,
+    /// Those who show the snippets, until they say that they don't any more.
+    on_snippets: RefCell<Vec<Box<dyn Fn() -> bool>>>,
 }
 
 impl Shared {
-    pub fn new(look: Rc<Look>, history: History, config: &Config) -> Rc<Self> {
+    pub fn new(
+        look: Rc<Look>,
+        history: History,
+        help: Help,
+        snippets_file: Option<PathBuf>,
+        config: &Config,
+    ) -> Rc<Self> {
         let shared = Rc::new(Self {
             look,
             history: Rc::new(RefCell::new(history)),
             stop_if_one_fails: Cell::default(),
             newest_on_top: Cell::default(),
+            suggests: Cell::default(),
+            explains: Cell::default(),
+            help,
+            snippets: RefCell::default(),
+            snippets_file,
+            on_snippets: RefCell::default(),
         });
+        shared.read_snippets();
         shared.take(config);
         shared
     }
@@ -127,6 +163,63 @@ impl Shared {
     pub fn take(&self, config: &Config) {
         self.stop_if_one_fails.set(config.stops_if_one_fails());
         self.newest_on_top.set(config.newest_on_top());
+        self.suggests.set(config.suggestions == ON);
+        self.explains.set(config.explanations == ON);
+    }
+
+    /// Read the snippets, which can have been changed by hand. If they can't be
+    /// read, this says why, and the ones that are there stay.
+    pub fn read_snippets(&self) -> Option<String> {
+        let file = self.snippets_file.as_ref()?;
+        match snippets::load(file) {
+            Ok(all) => {
+                *self.snippets.borrow_mut() = all;
+                None
+            }
+            Err(error) => {
+                // The whole error shows the line that is wrong, and that's a command.
+                crate::log!("snippets", "cannot read them: {}", error.kind());
+                Some(error.to_string())
+            }
+        }
+    }
+
+    /// Add a snippet, or put it in place of an old one.
+    pub fn save_snippet(&self, old: Option<&Snippet>, new: &Snippet) -> io::Result<()> {
+        if let Some(file) = &self.snippets_file {
+            snippets::save(file, old, new)?;
+            self.read_snippets();
+        } else {
+            let mut all = self.snippets.borrow_mut();
+            match all.iter_mut().find(|it| Some(&**it) == old) {
+                Some(it) => new.clone_into(it),
+                None => all.push(new.clone()),
+            }
+        }
+        self.snippets_changed();
+        Ok(())
+    }
+
+    pub fn delete_snippet(&self, snippet: &Snippet) -> io::Result<()> {
+        if let Some(file) = &self.snippets_file {
+            snippets::remove(file, snippet)?;
+            self.read_snippets();
+        } else {
+            self.snippets.borrow_mut().retain(|it| it != snippet);
+        }
+        self.snippets_changed();
+        Ok(())
+    }
+
+    /// Hear when the snippets have changed, as long as this gives true.
+    pub fn connect_snippets(&self, changed: impl Fn() -> bool + 'static) {
+        self.on_snippets.borrow_mut().push(Box::new(changed));
+    }
+
+    fn snippets_changed(&self) {
+        let all = self.on_snippets.take();
+        let mut still: Vec<_> = all.into_iter().filter(|changed| changed()).collect();
+        self.on_snippets.borrow_mut().append(&mut still);
     }
 }
 
@@ -168,8 +261,18 @@ pub struct TerminalTile {
     /// The command box with its prompt sign. Hidden for a full-screen program.
     command: gtk::Box,
     command_scroller: gtk::ScrolledWindow,
-    view: sourceview5::View,
+    view: Editor,
     below: Below,
+    completion: Completion,
+    explanation: Explanation,
+    finder: Finder,
+    /// The app is writing in the box, not the person.
+    filling: Cell<bool>,
+    /// The text and the cursor the last time either changed.
+    typed_at: Cell<(u64, i32)>,
+    changes: Cell<u64>,
+    /// Whether these are folders, for as long as one command is written.
+    folders: RefCell<HashMap<PathBuf, bool>>,
     output: Output,
     /// The output with the buttons for a block over it.
     over: gtk::Overlay,
@@ -181,7 +284,7 @@ pub struct TerminalTile {
     look: Rc<Look>,
     start: Start,
     /// The texts that were run in this terminal.
-    own_commands: RefCell<Vec<Rc<str>>>,
+    own_commands: RefCell<Vec<Arc<str>>>,
     /// For how many more frames the box is watched after a change.
     box_frames: Cell<u32>,
     /// Going back through them, until a command runs.
@@ -243,7 +346,7 @@ impl TerminalTile {
         root.set_hexpand(true);
         root.set_vexpand(true);
 
-        let view = sourceview5::View::new();
+        let view = Editor::new();
         view.add_css_class("gl-editor");
         view.set_wrap_mode(gtk::WrapMode::WordChar);
         view.set_hexpand(true);
@@ -273,7 +376,11 @@ impl TerminalTile {
         prompt.set_accessible_role(gtk::AccessibleRole::Presentation);
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         line.append(&prompt);
-        line.append(&command_scroller);
+        let explanation = Explanation::new();
+        let typing = gtk::Overlay::new();
+        typing.set_child(Some(&command_scroller));
+        typing.add_overlay(&explanation.label);
+        line.append(&typing);
         let below = Below::new();
         let command = gtk::Box::new(gtk::Orientation::Vertical, 0);
         command.add_css_class("gl-terminal-command");
@@ -300,6 +407,9 @@ impl TerminalTile {
         frame.set_overflow(gtk::Overflow::Hidden);
         frame.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
         frame.add_overlay(&root);
+        let (completion, finder) = (Completion::new(), Finder::new());
+        frame.add_overlay(&completion.frame);
+        frame.add_overlay(&finder.panel);
         frame.set_hexpand(true);
         frame.set_vexpand(true);
 
@@ -326,6 +436,13 @@ impl TerminalTile {
             command_scroller,
             view,
             below,
+            completion,
+            explanation,
+            finder,
+            filling: Cell::default(),
+            typed_at: Cell::default(),
+            folders: RefCell::default(),
+            changes: Cell::default(),
             output,
             over,
             tools,
@@ -411,6 +528,10 @@ impl TerminalTile {
 
         self.wire_pointer();
         self.wire_tools();
+        self.wire_blanks();
+        self.wire_completion();
+        self.wire_finder();
+        self.wire_clicks_beside();
         self.wire_box();
 
         for widget in [
@@ -521,12 +642,14 @@ impl TerminalTile {
 
     /// Whether what is typed now goes into this terminal.
     pub fn has_keyboard(&self) -> bool {
-        self.view.is_focus() || self.output.is_focus()
+        self.view.is_focus() || self.output.is_focus() || self.finder_has_focus()
     }
 
     /// Put the keyboard where it is of use.
     pub fn focus(&self) {
-        if self.wants_keys() || self.start.program.is_some() {
+        if self.finder.is_open() {
+            self.finder.entry.grab_focus();
+        } else if self.wants_keys() || self.start.program.is_some() {
             self.output.grab_focus();
         } else {
             self.view.grab_focus();
@@ -543,6 +666,7 @@ impl TerminalTile {
         if let Ok(buffer) = self.view.buffer().downcast::<sourceview5::Buffer>() {
             buffer.set_style_scheme(self.look.style_scheme().as_ref());
         }
+        self.restyle_blanks();
         let reading = self.look.reading().css_class();
         for widget in [
             self.root.upcast_ref::<gtk::Widget>(),
@@ -563,11 +687,13 @@ impl TerminalTile {
     }
 
     /// One of the settings all terminals go by has changed.
-    pub fn settings_changed(&self) {
+    pub fn settings_changed(self: &Rc<Self>) {
         let stop = self.shared.stop_if_one_fails.get();
         self.below.stop.set_active(stop);
         self.output
             .set_newest_on_top(self.shared.newest_on_top.get());
+        self.typed_at.take();
+        self.typing_changed();
     }
 
     /// It's there for one program, and has no shell.
@@ -611,6 +737,17 @@ impl TerminalTile {
             self.command_scroller.set_max_content_height(lines);
             self.fit_box();
         }
+        // This comes in the middle of a layout, which these would change.
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(tile) = weak.upgrade() {
+                tile.follow_typing();
+                tile.place_explanation();
+                if tile.finder.is_open() {
+                    tile.place_finder();
+                }
+            }
+        });
         let Some(size) = self.output.terminal_size(self.full_screen.get()) else {
             return;
         };
@@ -817,6 +954,8 @@ impl TerminalTile {
         let full_screen = session.borrow().is_full_screen();
         if self.full_screen.replace(full_screen) != full_screen {
             self.output.deselect();
+            self.completion.close();
+            self.close_finder();
             self.fill_with_program(full_screen);
             self.tools_for(None);
         }
@@ -1171,6 +1310,10 @@ impl TerminalTile {
 /// What the window's tests ask.
 #[cfg(test)]
 impl TerminalTile {
+    pub fn is_finding(&self) -> bool {
+        self.finder.is_open()
+    }
+
     pub fn is_ready(&self) -> bool {
         self.session()
             .is_some_and(|session| session.borrow().is_waiting())

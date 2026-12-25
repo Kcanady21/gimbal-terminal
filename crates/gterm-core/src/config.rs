@@ -58,6 +58,11 @@ pub const FAILS_STOP: &str = "stop";
 pub const FAILS_GO_ON: &str = "go-on";
 pub const WHEN_ONE_FAILS: &[&str] = &[FAILS_STOP, FAILS_GO_ON];
 
+/// For what is shown while someone types.
+pub const ON: &str = "on";
+pub const OFF: &str = "off";
+pub const ON_OFF: &[&str] = &[ON, OFF];
+
 /// Where the newest block is in the list.
 pub const NEWEST_BOTTOM: &str = "bottom";
 pub const NEWEST_TOP: &str = "top";
@@ -84,6 +89,9 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("terminal.paste", &["<Control><Shift>v", "<Shift>Insert"]),
     ("terminal.previous-command", &["<Control>Up"]),
     ("terminal.next-command", &["<Control>Down"]),
+    ("terminal.complete", &["<Control>space"]),
+    ("terminal.find-command", &["<Control>r"]),
+    ("terminal.help", &["F1"]),
     ("terminal.page-up", &["<Shift>Page_Up"]),
     ("terminal.page-down", &["<Shift>Page_Down"]),
     ("block.previous", &["<Control><Shift>Page_Up"]),
@@ -162,6 +170,10 @@ pub struct Config {
     pub when_one_fails: String,
     /// `bottom` or `top`.
     pub newest_block: String,
+    /// `on` or `off`: show the rest of a command from the history.
+    pub suggestions: String,
+    /// `on` or `off`: say what the command being written does.
+    pub explanations: String,
 }
 
 impl Default for Config {
@@ -179,6 +191,8 @@ impl Default for Config {
             title_bar: TitleBarMode::Gimbal,
             when_one_fails: FAILS_STOP.to_string(),
             newest_block: NEWEST_BOTTOM.to_string(),
+            suggestions: ON.to_string(),
+            explanations: ON.to_string(),
         }
     }
 }
@@ -331,6 +345,12 @@ pub fn parse(text: &str) -> Loaded {
             "newest_block" => {
                 loaded.config.newest_block =
                     one_of(key, item, NEWEST_BLOCK, NEWEST_BOTTOM, &mut loaded.warnings);
+            }
+            "suggestions" => {
+                loaded.config.suggestions = one_of(key, item, ON_OFF, ON, &mut loaded.warnings);
+            }
+            "explanations" => {
+                loaded.config.explanations = one_of(key, item, ON_OFF, ON, &mut loaded.warnings);
             }
             "when_one_fails" => {
                 loaded.config.when_one_fails =
@@ -564,7 +584,7 @@ pub fn write_key(path: &Path, key: &str, value: toml_edit::Item) -> std::io::Res
     write_document(path, &document)
 }
 
-fn read_document(path: &Path) -> std::io::Result<DocumentMut> {
+pub(crate) fn read_document(path: &Path) -> std::io::Result<DocumentMut> {
     match std::fs::read_to_string(path) {
         Ok(text) => text
             .parse::<DocumentMut>()
@@ -855,10 +875,13 @@ mod tests {
     }
 
     // A program in the terminal needs plain Ctrl+letter keys: Ctrl+C stops it,
-    // Ctrl+D ends it, Ctrl+W deletes a word.
+    // Ctrl+D ends it, Ctrl+W deletes a word. It gets those of the command box.
     #[test]
     fn no_default_key_is_plain_control_and_a_letter() {
         for (command, shortcuts) in DEFAULT_SHORTCUTS {
+            if crate::command::is_for_the_box(command) {
+                continue;
+            }
             for shortcut in *shortcuts {
                 let letter = shortcut.strip_prefix("<Control>").is_some_and(|key| {
                     key.len() == 1 && key.chars().all(|c| c.is_ascii_alphabetic())

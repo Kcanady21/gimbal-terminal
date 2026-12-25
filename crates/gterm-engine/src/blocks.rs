@@ -174,6 +174,11 @@ impl<S: Screen> Blocks<S> {
         }
     }
 
+    /// Bash is at its prompt for certain, and takes a key press as one.
+    pub fn is_at_prompt(&self) -> bool {
+        self.phase == Phase::Waiting
+    }
+
     /// The terminal the shell's output belongs to now.
     pub fn screen(&mut self) -> &mut S {
         let in_block = match self.phase {

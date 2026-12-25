@@ -7,6 +7,8 @@
 //! - [`blocks`] holds the rules for blocks, with no terminal in them.
 //! - [`shell`] starts bash with our markers, and [`pty`] runs it. [`split`] asks
 //!   bash where each command in a text ends.
+//! - [`words`] asks the shell that waits what could come next, and [`help`] reads
+//!   manuals.
 //! - [`vt`] is one terminal and the picture drawn from it, and [`select`] what is
 //!   selected in it. [`keys`] and [`mouse`] turn what the person does into bytes.
 //!   All four stand on `sys`, the bindings to libghostty-vt.
@@ -15,6 +17,7 @@
 //! pointer leaves the crate.
 
 pub mod blocks;
+pub mod help;
 pub mod keys;
 pub mod mouse;
 pub mod pty;
@@ -24,3 +27,4 @@ pub mod shell;
 pub mod split;
 mod sys;
 pub mod vt;
+pub mod words;

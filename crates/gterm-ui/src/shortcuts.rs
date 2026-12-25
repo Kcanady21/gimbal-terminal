@@ -26,10 +26,10 @@ use crate::window::TerminalWindow;
 use gterm_core::command::{self, Caller, Invocation};
 use gterm_core::config::{Config, default_shortcuts};
 
-const HINT: &str = "These keys work in Gimbal Terminal even while a program runs. Bringing back \
-                    a command works in the command box only, and a full-screen program gets \
-                    the keys for output. A shortcut your desktop already uses never reaches \
-                    it, so pick another one.";
+const HINT: &str = "These keys work in Gimbal Terminal even while a program runs. Bringing back, \
+                    completing and finding a command and showing examples work in the command \
+                    box only, and a full-screen program gets the keys for output. A shortcut \
+                    your desktop already uses never reaches it, so pick another one.";
 
 const PRINTABLE_REFUSAL: &str = "Add Ctrl, Alt or Super to a letter or number.";
 const TAB_REFUSAL: &str = "Tab and Return need Ctrl, Alt or Super.";
@@ -180,6 +180,17 @@ pub const NAMES: &[(&str, &str)] = &[
         "Bring back the previous command",
     ),
     ("terminal.next-command", "Bring back the next command"),
+    ("terminal.complete", "Complete the word"),
+    ("terminal.find-command", "Find a command"),
+    ("terminal.help", "Examples for the command"),
+    ("terminal.manual", "Open the command's manual"),
+    (
+        "terminal.suggestions-next",
+        "Suggest from the history, or not",
+    ),
+    ("terminal.explanations-next", "Explain commands, or not"),
+    ("snippet.save", "Save the command as a snippet"),
+    ("snippet.new", "New snippet"),
     (
         "terminal.when-one-fails-next",
         "Stop a list if one fails, or go on",
@@ -294,7 +305,7 @@ pub fn group_for(command: &str) -> Group {
     match area {
         "tab" => Group::Tabs,
         "group" | "split" => Group::Panes,
-        "terminal" => Group::Terminal,
+        "terminal" | "snippet" => Group::Terminal,
         "block" => Group::Blocks,
         "view" => Group::View,
         _ => Group::App,

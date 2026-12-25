@@ -10,12 +10,14 @@ were given, and the newest file in `docs/notes/` before writing code.
 
 ```
 Cargo.toml            the workspace; every dependency pinned with =x.y.z
-crates/gterm-engine   libghostty-vt's C API, bash on a pty, and one block for
-                      each command. No GTK
-crates/gterm-core     commands, settings, command line, and the model of tabs,
-                      groups and columns. No GTK
+crates/gterm-engine   libghostty-vt's C API, bash on a pty, one block for each
+                      command, and what Tab can mean. Uses gterm-core. No GTK
+crates/gterm-core     commands, settings, command line, the model of tabs, groups
+                      and columns; the history, snippets, manuals and examples,
+                      and reading a command that is being written. No GTK
 crates/gterm-ui       the app
-  src/terminal/       one terminal: the box, the output, the drawing, the keys
+  src/terminal/       one terminal: the box and what helps while typing, the
+                      output, the drawing, the keys
   src/window.rs       one window: its terminals and what the model says of them
   src/split.rs        the columns: tiles, dragging, borders, scrolling
 packaging/, nix/      desktop file, icon, NixOS module
@@ -45,6 +47,10 @@ Quote every path: the folder names contain a space and parentheses. On Gimbal OS
 the build libraries come from a shell:
 `nix-shell ~/.claude/skills/gimbal-os/shells/rust-gtk.nix`. Run every cargo
 command with `PATH="$T:$PATH"`.
+
+The examples (the tldr pages) come from the flake. An app started from the repo
+looks for them in `target/share/`: copy the `share/` of `nix build .#examples`
+there. Without them it has none.
 
 ## Done means (every change)
 
@@ -77,7 +83,12 @@ desktop's own display.**
   Nothing a test makes ends up in the person's `~/.config` or `~/.local`.
 - **Never log a command or its output.** Either can hold a password. Say which
   block it was, how long it took and how much it printed.
-- Never write output to disk. Commands go into the history file and nowhere else.
+- **Never give another program what was typed.** It can be a password, and anyone
+  on the computer sees what a program was started with. Look first which names
+  there are, and pass on only one of those (`gterm-engine/src/help.rs`). Tab is the
+  exception: the person's own bash does there what it does in any terminal.
+- Never write output to disk. Commands go into the history file, the ones the
+  person saves into `snippets.toml`, and nowhere else.
 
 ## How to write the code
 
@@ -96,7 +107,7 @@ desktop's own display.**
   desktop or the settings; durations go through `motion::ms`. Only `look/` builds
   CSS.
 - **Nothing that is measured may get slower by more than a tenth.** The numbers
-  are in `docs/notes/`, the newest in `M3.md`.
+  are in `docs/notes/`, the newest in `M4.md`.
 - **No new dependency without a reason,** pinned with `=x.y.z`.
 - **License header** in every source file:
   `// SPDX-License-Identifier: GPL-3.0-or-later`.

@@ -164,6 +164,7 @@ impl TerminalWindow {
                 ("Copy Command and Output", true, "block.copy"),
                 ("Copy Command", true, "block.copy-command"),
                 ("Copy Output", block.has_output, "block.copy-output"),
+                ("Save as Snippet…", true, "snippet.save"),
                 (
                     "Run Again",
                     done && !terminal.is_one_program(),

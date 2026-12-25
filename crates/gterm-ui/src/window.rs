@@ -433,7 +433,7 @@ impl TerminalWindow {
         popover.popup();
     }
 
-    fn focus_soon(self: &Rc<Self>) {
+    pub fn focus_soon(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
             if let Some(ui) = weak.upgrade().filter(|ui| !ui.is_gone()) {
@@ -876,7 +876,7 @@ impl TerminalWindow {
         }
     }
 
-    fn ask(self: &Rc<Self>, title: &str, body: &str, yes: &str, then: impl FnOnce() + 'static) {
+    pub fn ask(self: &Rc<Self>, title: &str, body: &str, yes: &str, then: impl FnOnce() + 'static) {
         if self.asking.replace(true) {
             return; // one question at a time
         }

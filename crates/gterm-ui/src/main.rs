@@ -3,11 +3,13 @@
 
 mod app;
 mod header;
+mod help;
 mod log;
 mod look;
 mod platform;
 mod settings;
 mod shortcuts;
+mod snippets;
 mod split;
 mod terminal;
 mod title_bar;

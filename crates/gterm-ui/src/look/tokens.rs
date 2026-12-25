@@ -35,6 +35,8 @@ pub const SPLIT_SCROLL_EDGE: f64 = 48.0;
 
 // The header's controls.
 pub const PILL_W: f64 = 270.0;
+/// The panel to find a command in, at its widest.
+pub const FINDER_W: f64 = 860.0;
 /// A new window's size, for a desktop that lets it choose.
 pub const DEFAULT_W: i32 = 1600;
 pub const DEFAULT_H: i32 = 1000;

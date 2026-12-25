@@ -164,6 +164,9 @@ impl TerminalTile {
             }
             let held = state & gtk::accelerator_get_default_mod_mask();
             let plain = held.is_empty();
+            if tile.typing_key(key, held) {
+                return glib::Propagation::Stop;
+            }
             // Back from wherever the person was looking.
             if plain && key == gdk::Key::Escape && tile.output.back_to_newest() {
                 return glib::Propagation::Stop;
@@ -187,6 +190,8 @@ impl TerminalTile {
         buffer.connect_changed(move |buffer| {
             if let Some(tile) = weak.upgrade() {
                 tile.keep_cursor_in_box();
+                tile.changes.set(tile.changes.get() + 1);
+                tile.typing_changed();
                 tile.below.refused.take();
                 tile.below.stop.set_visible(buffer.line_count() > 1);
                 if tile.below.back.get_visible() {
@@ -194,6 +199,12 @@ impl TerminalTile {
                 } else {
                     tile.below.say_nothing();
                 }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        buffer.connect_cursor_position_notify(move |_| {
+            if let Some(tile) = weak.upgrade() {
+                tile.typing_changed();
             }
         });
         let weak = Rc::downgrade(self);
@@ -223,7 +234,41 @@ impl TerminalTile {
         });
     }
 
-    fn box_text(&self) -> String {
+    /// The keys that are about what is shown while someone types. True if it was
+    /// one of them.
+    pub(super) fn typing_key(self: &Rc<Self>, key: gdk::Key, held: gdk::ModifierType) -> bool {
+        use gdk::Key;
+        let is_back = matches!(key, Key::Tab | Key::ISO_Left_Tab | Key::KP_Tab)
+            && held == gdk::ModifierType::SHIFT_MASK;
+        if is_back {
+            return self.tab(true);
+        }
+        if !held.is_empty() {
+            return false;
+        }
+        if matches!(key, Key::Tab | Key::KP_Tab) {
+            return self.tab(false);
+        }
+        if self.completion.is_open() {
+            let rows = &self.completion.rows;
+            match key {
+                Key::Down | Key::KP_Down => rows.go(1),
+                Key::Up | Key::KP_Up => rows.go(-1),
+                Key::Page_Down | Key::KP_Page_Down => rows.go(completion::ROWS),
+                Key::Page_Up | Key::KP_Page_Up => rows.go(-completion::ROWS),
+                Key::Return | Key::KP_Enter => self.take_chosen(),
+                Key::Escape => self.close_list(),
+                _ => return false,
+            }
+            return true;
+        }
+        match key {
+            Key::Right | Key::KP_Right | Key::End | Key::KP_End => self.take_suggestion(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn box_text(&self) -> String {
         let buffer = self.view.buffer();
         let (start, end) = buffer.bounds();
         buffer.text(&start, &end, false).to_string()
@@ -297,7 +342,17 @@ impl TerminalTile {
         if text.trim().is_empty() {
             return;
         }
-        if self.below.refused.borrow().as_deref() == Some(&text) {
+        let is_sure = self.below.refused.borrow().as_deref() == Some(&text);
+        if let Some(blank) = self.first_blank().filter(|_| !is_sure) {
+            self.go_to_first_blank();
+            self.below.say(&format!(
+                "“{}” stands for something else. Fill it in, or press Enter again to run it as it is.",
+                name_of(&blank)
+            ));
+            *self.below.refused.borrow_mut() = Some(text);
+            return;
+        }
+        if is_sure && self.first_blank().is_none() {
             // The person knows what we think of it. Bash has the last word.
             self.run_text(&text, vec![text.clone()]);
             return;
@@ -399,6 +454,7 @@ impl TerminalTile {
             buffer.delete(&mut start, &mut end);
             buffer.end_user_action();
         }
+        self.completion.close();
         self.remember(&to_keep(text, &commands));
         self.output.mark(None);
         self.output.follow();

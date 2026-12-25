@@ -9,12 +9,12 @@
 //! Only the person can read it: a command can have a password in it. One that
 //! starts with a space isn't kept. What a command printed never is.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// How many are kept. The file grows to [`MOST`] before it is cut back.
@@ -24,6 +24,16 @@ const MOST: usize = 25_000;
 /// Longer than this it's a file someone pasted, not a command to come back to.
 const LONGEST: usize = 64 << 10;
 
+/// A command that was run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Earlier {
+    pub command: Arc<str>,
+    /// Where. Empty if nobody knows.
+    pub folder: Arc<str>,
+    /// When, in seconds since 1970, or 0.
+    pub time: u64,
+}
+
 /// Every command, the newest last.
 pub struct History {
     /// None keeps nothing on disk.
@@ -31,7 +41,7 @@ pub struct History {
     /// What it starts with when there is no file yet.
     bash: Option<PathBuf>,
     /// Read when it is first needed.
-    commands: Option<Vec<Rc<str>>>,
+    commands: Option<Vec<Earlier>>,
 }
 
 /// `$XDG_STATE_HOME/gimbal-terminal/history`, or under `$HOME/.local/state`.
@@ -64,7 +74,7 @@ impl History {
         command: &str,
         folder: &Path,
         now: SystemTime,
-    ) -> io::Result<Option<Rc<str>>> {
+    ) -> io::Result<Option<Arc<str>>> {
         let command = command.trim_end().trim_start_matches('\n');
         if command.is_empty() || is_private(command) || command.len() > LONGEST {
             return Ok(None);
@@ -73,23 +83,66 @@ impl History {
         // the app ends.
         let read = self.commands().map(|_| ());
         let commands = self.commands.get_or_insert_default();
-        if let Some(last) = commands.last().filter(|last| ***last == *command) {
-            return Ok(Some(last.clone()));
+        let folder = folder.to_string_lossy();
+        // The same again in the same place is only one to come back to.
+        if let Some(last) = commands
+            .last()
+            .filter(|last| *last.command == *command && *last.folder == *folder)
+        {
+            return Ok(Some(last.command.clone()));
         }
-        let kept: Rc<str> = command.into();
-        commands.push(kept.clone());
+        let time = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs());
+        let kept: Arc<str> = command.into();
+        commands.push(Earlier {
+            command: kept.clone(),
+            folder: (*folder).into(),
+            time,
+        });
         read?;
         if let Some(file) = &self.file {
-            let time = now
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |time| time.as_secs());
-            open(file)?.write_all(line(time, &folder.to_string_lossy(), command).as_bytes())?;
+            open(file)?.write_all(line(time, &folder, command).as_bytes())?;
         }
         Ok(Some(kept))
     }
 
+    /// The newest command that starts with this and goes on, one that ran in this
+    /// folder before any other. `is_folder` says whether there is such a folder
+    /// here: `cd` to one that isn't there is of no use.
+    pub fn suggest(
+        &mut self,
+        start: &str,
+        folder: &str,
+        mut is_folder: impl FnMut(&str) -> bool,
+    ) -> Option<Arc<str>> {
+        if start.trim().is_empty() || is_private(start) {
+            return None;
+        }
+        let mut elsewhere = None;
+        for one in self.commands().ok()?.iter().rev() {
+            if one.command.len() <= start.len() || !one.command.starts_with(start) {
+                continue;
+            }
+            let mut fits = || {
+                let place = one.command.strip_prefix("cd ").map(str::trim);
+                place.is_none_or(|place| {
+                    place.contains(['\'', '"', '$', '\\', ';', '&']) || is_folder(place)
+                })
+            };
+            if *one.folder == *folder {
+                if fits() {
+                    return Some(one.command.clone());
+                }
+            } else if elsewhere.is_none() && fits() {
+                elsewhere = Some(one.command.clone());
+            }
+        }
+        elsewhere
+    }
+
     /// Every command, the newest last. The first call reads them.
-    pub fn commands(&mut self) -> io::Result<&mut Vec<Rc<str>>> {
+    pub fn commands(&mut self) -> io::Result<&mut Vec<Earlier>> {
         if self.commands.is_none() {
             let commands = self.commands.insert(Vec::new());
             *commands = match &self.file {
@@ -101,7 +154,7 @@ impl History {
     }
 }
 
-fn load(file: &Path, bash: Option<&Path>) -> io::Result<Vec<Rc<str>>> {
+fn load(file: &Path, bash: Option<&Path>) -> io::Result<Vec<Earlier>> {
     let text = match fs::read(file) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -130,11 +183,23 @@ fn load(file: &Path, bash: Option<&Path>) -> io::Result<Vec<Rc<str>>> {
         out.write_all((newest.join("\n") + "\n").as_bytes())?;
         fs::rename(&beside, file)?;
     }
+    // Many commands run in few folders.
+    let mut folders: HashMap<&str, Arc<str>> = HashMap::new();
     Ok(newest
         .iter()
-        .filter_map(|line| line.split('\t').nth(2))
-        .map(|command| unescape(command).into())
-        .filter(|command: &Rc<str>| !command.is_empty())
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let (time, folder) = (parts.next()?, parts.next()?);
+            let command = unescape(parts.next()?);
+            let folder = folders
+                .entry(folder)
+                .or_insert_with(|| unescape(folder).into());
+            (!command.is_empty()).then(|| Earlier {
+                command: command.into(),
+                folder: folder.clone(),
+                time: time.parse().unwrap_or(0),
+            })
+        })
         .collect())
 }
 
@@ -226,7 +291,7 @@ fn read_bash(text: &str) -> Vec<(u64, String)> {
 #[derive(Debug)]
 pub struct Walk {
     /// What was in the box, and then the commands, the newest first.
-    texts: Vec<Rc<str>>,
+    texts: Vec<Arc<str>>,
     at: usize,
 }
 
@@ -234,10 +299,11 @@ impl Walk {
     /// `own` are the commands run in this terminal and `all` those of every
     /// terminal, both with the newest last. This one's come first, and each
     /// command once.
-    pub fn new(own: &[Rc<str>], all: &[Rc<str>], in_box: &str) -> Self {
+    pub fn new(own: &[Arc<str>], all: &[Earlier], in_box: &str) -> Self {
         let mut seen: HashSet<&str> = HashSet::from([in_box]);
-        let mut texts: Vec<Rc<str>> = vec![in_box.into()];
-        for command in own.iter().rev().chain(all.iter().rev()) {
+        let mut texts: Vec<Arc<str>> = vec![in_box.into()];
+        let all = all.iter().map(|one| &one.command);
+        for command in own.iter().rev().chain(all.rev()) {
             if seen.insert(command) {
                 texts.push(command.clone());
             }
@@ -247,7 +313,7 @@ impl Walk {
 
     /// One further back, or, not `back`, one nearer. `in_box` is what the box
     /// has now. None at either end.
-    pub fn step(&mut self, back: bool, in_box: &str) -> Option<Rc<str>> {
+    pub fn step(&mut self, back: bool, in_box: &str) -> Option<Arc<str>> {
         let to = if back {
             self.at + 1
         } else {
@@ -314,7 +380,8 @@ mod tests {
 
     fn texts(history: &mut History) -> Vec<String> {
         let commands = history.commands().expect("readable");
-        commands.iter().map(|command| command.to_string()).collect()
+        let commands = commands.iter().map(|one| one.command.to_string());
+        commands.collect()
     }
 
     #[test]
@@ -332,7 +399,7 @@ mod tests {
         assert_eq!(kept(" export KEY=1", &[" export KEY=1"]), "");
     }
 
-    fn add(history: &mut History, command: &str) -> Option<Rc<str>> {
+    fn add(history: &mut History, command: &str) -> Option<Arc<str>> {
         let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_000_000);
         history
             .add(command, Path::new("/home/x"), when)
@@ -448,24 +515,89 @@ mod tests {
         assert_eq!(texts(&mut history), ["one", "two"]);
     }
 
-    fn list(commands: &[&str]) -> Vec<Rc<str>> {
+    /// Run in these folders.
+    fn ran(commands: &[(&str, &str)]) -> Vec<Earlier> {
+        let one = |(folder, command): &(&str, &str)| Earlier {
+            command: (*command).into(),
+            folder: (*folder).into(),
+            time: 0,
+        };
+        commands.iter().map(one).collect()
+    }
+
+    #[test]
+    fn where_and_when_a_command_ran_is_known_the_next_time() {
+        let scratch = Scratch::new("where");
+        let mut history = scratch.open();
+        let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        for (command, folder, time) in [("ls", "/a\tb", 5), ("make", "/src", 7), ("make", "/x", 9)]
+        {
+            history
+                .add(command, Path::new(folder), at(time))
+                .expect("kept");
+        }
+        let expected = history.commands().expect("readable").clone();
+        let read = scratch.open().commands().expect("readable").clone();
+        assert_eq!(read, expected);
+        assert_eq!((&*read[0].folder, read[0].time), ("/a\tb", 5));
+        assert_eq!(read.len(), 3, "the same in another place counts");
+    }
+
+    #[test]
+    fn the_newest_that_starts_so_is_suggested_and_one_from_here_first() {
+        let mut history = History::nowhere();
+        *history.commands().expect("nothing") = ran(&[
+            ("/src", "git push origin main"),
+            ("/src", "cd target"),
+            ("/home", "git pull"),
+            ("/home", "cd src"),
+            ("/home", "cd 'a b'"),
+            ("/home", "git"),
+        ]);
+        let mut suggest = |start: &str, folder: &str| {
+            let is_folder = |name: &str| name == "target";
+            history
+                .suggest(start, folder, is_folder)
+                .map(|it| it.to_string())
+        };
+        assert_eq!(
+            suggest("git", "/src").as_deref(),
+            Some("git push origin main")
+        );
+        assert_eq!(suggest("git", "/home").as_deref(), Some("git pull"));
+        assert_eq!(suggest("git", "/else").as_deref(), Some("git pull"));
+        assert_eq!(
+            suggest("git pu", "/src").as_deref(),
+            Some("git push origin main")
+        );
+        assert_eq!(suggest("git pull", "/home"), None, "it's all there");
+        // There is no such folder, or nobody can tell.
+        assert_eq!(suggest("cd s", "/home"), None);
+        assert_eq!(suggest("cd t", "/src").as_deref(), Some("cd target"));
+        assert_eq!(suggest("cd 'a", "/home").as_deref(), Some("cd 'a b'"));
+        for nothing in ["", " ", " git", "x"] {
+            assert_eq!(suggest(nothing, "/home"), None, "{nothing:?}");
+        }
+    }
+
+    fn list(commands: &[&str]) -> Vec<Arc<str>> {
         commands.iter().map(|command| (*command).into()).collect()
     }
 
     #[test]
     fn this_terminals_commands_come_first_and_each_one_once() {
         let own = list(&["make", "vim a", "make"]);
-        let all = list(&[
-            "old",
-            "make",
-            "elsewhere",
-            "vim a",
-            "make",
-            "newest elsewhere",
+        let all = ran(&[
+            ("", "old"),
+            ("", "make"),
+            ("", "elsewhere"),
+            ("", "vim a"),
+            ("", "make"),
+            ("", "newest elsewhere"),
         ]);
         let mut walk = Walk::new(&own, &all, "");
         let mut found = Vec::new();
-        while let Some(text) = walk.step(true, found.last().map_or("", |text: &Rc<str>| text)) {
+        while let Some(text) = walk.step(true, found.last().map_or("", |text: &Arc<str>| text)) {
             found.push(text);
         }
         let expected = ["make", "vim a", "newest elsewhere", "elsewhere", "old"];
@@ -474,7 +606,7 @@ mod tests {
 
     #[test]
     fn what_was_being_written_comes_back_and_changes_stay() {
-        let all = list(&["one", "two"]);
+        let all = ran(&[("", "one"), ("", "two")]);
         let mut walk = Walk::new(&[], &all, "half a comm");
         assert_eq!(walk.step(false, "half a comm"), None, "the near end");
         assert_eq!(walk.step(true, "half a comm").as_deref(), Some("two"));

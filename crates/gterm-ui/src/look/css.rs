@@ -68,6 +68,7 @@ fn css_impl(
     let (tc, trow, tsmall) = (t(TEXT_CONTROL), t(TEXT_ROW), t(TEXT_SMALL));
     let (itc, inav, ismall) = (p(ICON_TAB_CLOSE), p(ICON_NAV), p(ICON_HEADER_SMALL));
     let editor_size = scaled(TEXT_EDITOR * text_zoom, scale);
+    let small_text = t(TEXT_EDITOR);
     let pill_h = pill_height(scale, ui_text_size) - 2 * mid;
     let bar_h = tile_bar_height(scale, ui_text_size);
     let bar_pad = (gs / 2).max(1);
@@ -195,10 +196,36 @@ window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimb
 .gl-terminal-back:active {{ background-color: {ACTIVE}; }}
 .gl-terminal-back:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-terminal-stop {{ color: alpha({FG}, 0.75); font-size: {tsmall}px; margin-left: {gm}px; }}
+.gl-explains {{ color: alpha({FG}, 0.6); font-size: {tsmall}px; }}
+/* A list to choose from: under the word that Tab completes, and in the panel to
+   find a command in. */
+.gl-choices, .gl-finder {{ background-color: {RAISED}; color: {FG}; border: {thin}px solid {OUTLINE}; border-radius: {ri}px; }}
+.gl-choices {{ padding: {gs2}px; }}
+.gl-finder {{ padding: {gm}px; border-radius: {r}px; }}
+.gl-finder .gl-field {{ margin-bottom: {gs}px; }}
+.gl-finder .gl-field entry > text > selection {{ color: {FG}; }}
+.gl-finder-head {{ margin-bottom: {gs}px; }}
+.gl-finder-title {{ font-weight: bold; font-size: {trow}px; margin-right: {gm}px; }}
+.gl-finder-note {{ color: alpha({FG}, 0.75); font-size: {tsmall}px; }}
+.gl-choices scrolledwindow, .gl-finder scrolledwindow, .gl-choice-list {{ background-color: transparent; }}
+.gl-choice-list > row {{ padding: 0; border-radius: {ri}px; background-color: transparent; }}
+.gl-choice-list > row:hover {{ background-color: {HOVER}; }}
+.gl-choice-list > row:selected {{ background-color: alpha(@accent_bg_color, 0.45); }}
+.gl-choice {{ padding: {gs2}px {gs}px; }}
+.gl-choice-text {{ color: {FG}; font-size: {small_text}px; }}
+.gl-choice-about {{ color: alpha({FG}, 0.65); font-size: {tsmall}px; }}
+.gl-choices .gl-choice-about {{ margin-left: {gm}px; }}
+.gl-choice-side {{ color: alpha({FG}, 0.5); font-size: {tsmall}px; margin-left: {gm}px; }}
+.gl-choice .code, .gl-snippet .code, .gl-snippet-command {{ {mono_prefix}}}
+.gl-snippet {{ padding: {gs2}px 0; }}
+.gl-snippet-frame {{ border: {hair}px solid {RULE}; border-radius: {ri}px; }}
+.gl-snippet-command {{ padding: {gs}px; font-size: {editor_size}px; }}
 window.gimbal-look .gl-terminal.gl-reading-gray {{ background-color: {READING_GRAY_BG}; }}
 window.gimbal-look .gl-terminal.gl-reading-paper {{ background-color: {READING_PAPER_BG}; }}
-.gl-reading-gray .gl-terminal-said, .gl-reading-gray .gl-terminal-note, .gl-reading-gray .gl-terminal-stop, .gl-reading-gray .gl-terminal-back {{ color: {READING_GRAY_FG}; }}
-.gl-reading-paper .gl-terminal-said, .gl-reading-paper .gl-terminal-note, .gl-reading-paper .gl-terminal-stop, .gl-reading-paper .gl-terminal-back {{ color: {READING_PAPER_FG}; }}
+.gl-reading-gray .gl-terminal-said, .gl-reading-gray .gl-terminal-note, .gl-reading-gray .gl-terminal-stop, .gl-reading-gray .gl-terminal-command .gl-terminal-back {{ color: {READING_GRAY_FG}; }}
+.gl-reading-gray .gl-explains {{ color: alpha({READING_GRAY_FG}, 0.7); }}
+.gl-reading-paper .gl-terminal-said, .gl-reading-paper .gl-terminal-note, .gl-reading-paper .gl-terminal-stop, .gl-reading-paper .gl-terminal-command .gl-terminal-back {{ color: {READING_PAPER_FG}; }}
+.gl-reading-paper .gl-explains {{ color: alpha({READING_PAPER_FG}, 0.7); }}
 /* Reading colours own the terminal's whole surface: the fixed background is
    the point, so it stays opaque whatever the window opacity is. */
 window.gimbal-look .gl-editor.gl-reading-gray, window.gimbal-look .gl-editor.gl-reading-gray > text, window.gimbal-look .gl-editor.gl-reading-gray > border.left, window.gimbal-look .gl-editor.gl-reading-gray > border.right, window.gimbal-look .gl-editor.gl-reading-gray > border.left > gutter, window.gimbal-look .gl-editor.gl-reading-gray > border.right > gutter, window.gimbal-look .gl-editor-scroll.gl-reading-gray, window.gimbal-look .gl-editor-scroll.gl-reading-gray > viewport {{ background-color: {READING_GRAY_BG}; }}

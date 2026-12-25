@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 async-channel.workspace = true
+gterm-core.workspace = true
 rustix = { workspace = true, features = ["event", "pipe", "pty", "stdio", "termios"] }
 
 [build-dependencies]

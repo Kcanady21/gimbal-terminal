@@ -14,6 +14,7 @@ use crate::blocks::{Block, Blocks, Event, Screen};
 use crate::pty::{FromShell, Pty};
 use crate::shell::{self, Marker, StartupFile, Token};
 use crate::vt::{Colors, Size, Terminal, encode_paste};
+use crate::words::{Asking, KEY, Pipes, Question};
 
 /// What terminals are told they are. A name of our own would be unknown on
 /// other machines, which breaks programs over ssh.
@@ -45,6 +46,7 @@ pub struct Options {
 pub struct Session {
     pty: Pty,
     token: Token,
+    pipes: Pipes,
     blocks: Blocks<Terminal>,
     /// The size and colours the next terminal is made with.
     fresh: Rc<RefCell<(Size, Colors)>>,
@@ -133,6 +135,7 @@ impl Session {
         Ok((
             Self {
                 pty,
+                pipes: Pipes::new(token.pipes()),
                 token,
                 blocks,
                 fresh,
@@ -209,6 +212,16 @@ impl Session {
         data.push(b'\r');
         self.blocks.sent(text, Instant::now());
         self.pty.write(data);
+    }
+
+    /// Ask the shell what could come next. None if it isn't waiting for a command.
+    pub fn ask(&mut self, question: &Question) -> Option<Asking> {
+        if !self.blocks.is_at_prompt() {
+            return None;
+        }
+        let asking = self.pipes.ask(question).ok()?;
+        self.pty.write(KEY.to_vec());
+        Some(asking)
     }
 
     /// Send keys to the running program. `text` is what they type, if
@@ -831,5 +844,238 @@ mod tests {
             let file = std::fs::read_to_string(bash.home.join(".bash_history"));
             assert_eq!(file.expect("bash wrote it"), expected, "{bashrc}");
         }
+    }
+
+    // ----- what could come next -------------------------------------------
+
+    use crate::words::{Answer, What};
+    use gterm_core::shell_text::here;
+
+    impl Bash {
+        fn start_asking(&mut self, text: &str) -> Asking {
+            let here = here(text, text.len()).expect("a command");
+            let question = Question::about(text, &here);
+            self.session.ask(&question).expect("it waits")
+        }
+
+        #[track_caller]
+        fn ask(&mut self, text: &str) -> Answer {
+            let asking = self.start_asking(text);
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(answer) = asking.answer_now() {
+                    return answer;
+                }
+                assert!(Instant::now() < end, "no answer to {text:?}");
+                self.listen(Duration::from_millis(1));
+            }
+        }
+
+        #[track_caller]
+        fn found(&mut self, text: &str) -> Vec<String> {
+            let answer = self.ask(text).found.into_iter();
+            answer.map(|(_, text)| text).collect()
+        }
+
+        /// The processes in the shell's session.
+        fn processes(&self) -> usize {
+            let shell = self.session.shell().to_string();
+            let all = std::fs::read_dir("/proc").expect("/proc").flatten();
+            all.filter(|entry| {
+                std::fs::read_to_string(entry.path().join("stat")).is_ok_and(|stat| {
+                    let rest = stat.rsplit(')').next().unwrap_or_default();
+                    let fields: Vec<&str> = rest.split_whitespace().collect();
+                    fields.first() != Some(&"Z") && fields.get(3) == Some(&shell.as_str())
+                })
+            })
+            .count()
+        }
+
+        fn pipes_left(&self) -> usize {
+            let base = self.session.token.pipes();
+            let left = ["ask", "say"].map(|end| base.with_extension(end).exists());
+            left.into_iter().filter(|there| *there).count()
+        }
+    }
+
+    #[test]
+    fn the_waiting_shell_knows_what_could_come_next() {
+        let mut bash = Bash::with("alias qzxa=ls\nqzxf() { :; }\nQZXV=1\n", "");
+        bash.run("mkdir -p 'my dir/in' Docs; touch 'my file' \"it's\" docker .hidden");
+        let mut found = bash.ask("qzx").found;
+        found.sort();
+        let names = [(What::Alias, "qzxa"), (What::Function, "qzxf")];
+        assert_eq!(found, names.map(|(what, name)| (what, name.to_string())));
+        // One that is made now counts, too.
+        bash.run("qzxnew() { :; }");
+        assert_eq!(bash.found("qzxn"), ["qzxnew"]);
+        assert!(bash.found("ec").contains(&"echo".to_string()));
+        assert_eq!(bash.found("echo $QZX"), ["QZXV"]);
+        assert_eq!(bash.found("echo \"${QZX"), ["QZXV"]);
+        // What answers has variables, too, and they are nobody's business.
+        bash.run("count=7; complete -v vars");
+        for (start, expected) in [
+            ("kin", vec![]),
+            ("piec", vec![]),
+            ("spe", vec![]),
+            ("COMP_LIN", vec![]),
+            ("coun", vec!["count"]),
+        ] {
+            assert_eq!(bash.found(&format!("echo ${start}")), expected);
+            assert_eq!(bash.found(&format!("vars {start}")), expected);
+        }
+
+        let mut files = bash.ask("nothing my").found;
+        files.sort();
+        let both = [(What::Folder, "my dir"), (What::File, "my file")];
+        assert_eq!(files, both.map(|(what, name)| (what, name.to_string())));
+        assert!(bash.ask("nothing my").are_files);
+        assert_eq!(bash.found("nothing 'my f"), ["my file"]);
+        assert_eq!(bash.found("nothing my\\ dir/"), ["my dir/in"]);
+        assert_eq!(bash.found("nothing ~/my\\ f"), ["~/my file"]);
+        assert_eq!(
+            bash.ask("nothing ~/Docs").found,
+            [(What::Folder, "~/Docs".into())]
+        );
+        assert_eq!(bash.found("nothing $HOME/Docs"), ["$HOME/Docs"]);
+        assert_eq!(bash.found("nothing >it"), ["it's"]);
+        let mut either = bash.found("nothing do");
+        either.sort();
+        assert_eq!(either, ["Docs", "docker"], "capitals don't matter");
+        assert_eq!(bash.found("nothing zzz"), [""; 0]);
+        assert_eq!(bash.session.blocks().len(), 3, "nothing of it shows");
+    }
+
+    #[test]
+    fn a_completion_gets_what_bash_would_give_it() {
+        let show = r#"
+            _show() {
+              COMPREPLY=("$1|$2|$3|${#COMP_WORDS[@]}|$COMP_CWORD|$COMP_LINE|$COMP_POINT")
+              compopt -o nospace
+            }
+            complete -F _show thing
+            alias t='thing one'
+            alias grab='grab --all'
+            complete -W "one two three" -o nosort list
+            _later() { complete -W "loaded" "$1"; return 124; }
+            complete -D -F _later
+            _empty() { COMPREPLY=(); }
+            complete -o default -F _empty files
+            complete -F _empty none
+            complete -d folders
+            _names() { compopt -o filenames; COMPREPLY=("a b" Docs); }
+            complete -F _names names
+            _quoted() { [[ ${COMP_WORDS[-1]} == \'* ]] && COMPREPLY=("${COMP_WORDS[-1]}|$2|$COMP_LINE"); }
+            complete -F _quoted quoted
+        "#;
+        let mut bash = Bash::with(show, "");
+        bash.run("mkdir Docs; touch 'a b'");
+        assert_eq!(bash.found("thing a b"), ["thing|b|a|3|2|thing a b|9"]);
+        assert_eq!(bash.found("ls; thing "), ["thing||thing|2|1|thing |6"]);
+        assert_eq!(bash.found("thing --x=y"), ["thing|y|=|4|3|thing --x=y|11"]);
+        assert_eq!(
+            bash.found("thing 'a b"),
+            ["thing|a b|thing|2|1|thing 'a b|10"]
+        );
+        assert_eq!(
+            bash.found("./bin/thing x"),
+            ["./bin/thing|x|./bin/thing|2|1|./bin/thing x|13"]
+        );
+        // An alias is what it stands for.
+        assert_eq!(bash.found("t a"), ["thing|a|one|3|2|thing one a|11"]);
+        assert!(bash.ask("thing ").no_space);
+        let list = bash.ask("list t");
+        assert!(list.in_order && !list.no_space && !list.are_files);
+        assert_eq!(
+            list.found,
+            ["two", "three"].map(|it| (What::Word, it.to_string()))
+        );
+        assert_eq!(
+            bash.found("other "),
+            ["loaded"],
+            "what a package has for it"
+        );
+        assert_eq!(bash.found("grab "), ["loaded"], "not without end");
+        assert_eq!(
+            bash.found("files a"),
+            ["a b"],
+            "files if there's nothing else"
+        );
+        assert_eq!(bash.found("none a"), [""; 0]);
+        assert_eq!(bash.found("none ./a"), ["./a b"], "but a path is one");
+        // However it is quoted, it comes as if after one open quote.
+        for word in ["a\\ b", "'a b", "\"a b", "'a 'b", "a' b"] {
+            let found = bash.found(&format!("quoted {word}"));
+            assert_eq!(found, ["'a b|a b|quoted 'a b"], "{word}");
+        }
+        assert_eq!(
+            bash.found("quoted x=it\\'s"),
+            [r"'it'\''s|it's|quoted x='it'\''s"]
+        );
+        assert_eq!(bash.found("folders "), ["Docs"]);
+        let names = bash.ask("names ").found;
+        assert_eq!(
+            names,
+            [(What::File, "a b".into()), (What::Folder, "Docs".into())]
+        );
+        // Nothing of all this has changed the shell itself.
+        let (kept, _) = bash.result("complete -p | grep -c loaded; type -t compopt");
+        assert_eq!(kept, "0\nbuiltin");
+    }
+
+    #[test]
+    fn asking_leaves_the_shell_as_it_was() {
+        for keys in ["emacs", "vi"] {
+            let mut bash = Bash::with(&format!("set -o {keys}\nset -u\n"), "");
+            for (before, after, expected) in [
+                ("(exit 9)", "echo $?", "9"),
+                ("echo one two", "echo $_", "two"),
+                ("false | true | (exit 3)", "echo ${PIPESTATUS[*]}", "1 0 3"),
+            ] {
+                bash.run(before);
+                bash.ask("ec");
+                assert_eq!(bash.result(after).0, expected, "{after} with {keys}");
+            }
+            // Right before a command, and with nobody waiting for the answer.
+            drop(bash.start_asking("ec"));
+            let asking = bash.start_asking("ec");
+            assert_eq!(bash.result("echo behind"), ok("behind"));
+            bash.wait("the answer", |_| asking.answer_now().is_some());
+            bash.session.run("read x");
+            bash.wait("it to run", |bash| bash.session.running().is_some());
+            let here = here("ec", 2).expect("a command");
+            assert!(bash.session.ask(&Question::about("ec", &here)).is_none());
+            bash.type_text("\r");
+            bash.wait("the end", |bash| bash.session.is_waiting());
+        }
+    }
+
+    #[test]
+    fn a_completion_that_hangs_is_ended_with_all_it_started() {
+        let hang = "_hang() { sleep 1000 | cat; }\ncomplete -F _hang hang\n\
+                    _stay() { trap '' TERM; while :; do sleep 0.05; done; }\ncomplete -F _stay stay\n";
+        let mut bash = Bash::with(hang, "");
+        let before = bash.processes();
+        for command in ["hang ", "stay "] {
+            let asking = bash.start_asking(command);
+            bash.wait("the copy", |bash| bash.processes() > before);
+            assert_eq!(
+                bash.result("echo free"),
+                ok("free"),
+                "the shell isn't held up"
+            );
+            bash.wait("the pipes to go", |bash| bash.pipes_left() == 0);
+            drop(asking);
+            bash.wait("the end of it all", |bash| bash.processes() == before);
+        }
+        // The next question stops the one before.
+        let _first = bash.start_asking("hang ");
+        bash.listen(Duration::from_millis(100));
+        assert_eq!(bash.found("ech"), ["echo"]);
+        bash.wait("the end of the first", |bash| bash.processes() == before);
+        drop(bash.start_asking("hang "));
+        let base = bash.session.token.pipes();
+        drop(bash);
+        assert!(!base.with_extension("ask").exists() && !base.with_extension("say").exists());
     }
 }

@@ -13,6 +13,7 @@ use std::rc::{Rc, Weak};
 use adw::prelude::*;
 use gtk::{gdk, gio};
 
+use crate::help::{self, Help};
 use crate::look::Look;
 use crate::shortcuts::same_accelerator;
 use crate::terminal::{Shared, Start, What};
@@ -21,11 +22,12 @@ use gterm_core::command::{self, ArgValue, Caller, Invocation};
 use gterm_core::config::{
     self, Config, DEFAULT_OPACITY, DEFAULT_SCALE, DEFAULT_SPLIT_GAP, DEFAULT_TEXT_ZOOM,
     DEFAULT_UI_TEXT_SIZE, MAX_OPACITY, MAX_SCALE, MAX_SPLIT_GAP, MAX_TEXT_ZOOM, MAX_UI_TEXT_SIZE,
-    MIN_OPACITY, MIN_SCALE, MIN_TEXT_ZOOM, MIN_UI_TEXT_SIZE, NEWEST_BLOCK, READING_COLORS,
+    MIN_OPACITY, MIN_SCALE, MIN_TEXT_ZOOM, MIN_UI_TEXT_SIZE, NEWEST_BLOCK, ON_OFF, READING_COLORS,
     SPLIT_GAP_STEP, TitleBarMode, WHEN_ONE_FAILS,
 };
 use gterm_core::desktop_keys::{self, KeyBind};
 use gterm_core::history::{self, History};
+use gterm_core::snippets::{self, Snippet};
 use gterm_core::workspace::FocusDir;
 
 /// One step of each setting.
@@ -99,9 +101,11 @@ impl State {
             History::new(history::default_path(), Some(bash))
         };
         let look = Look::new(&config);
+        let help = Help::new(help::examples_file(), "man".into());
+        let snippets_file = config_path.as_deref().map(snippets::path_beside);
         let state = Rc::new(Self {
             application: application.clone(),
-            shared: Shared::new(look.clone(), history, &config),
+            shared: Shared::new(look.clone(), history, help, snippets_file, &config),
             look,
             config: RefCell::new(config),
             config_path,
@@ -410,11 +414,21 @@ impl State {
         self.set_reading_colors(next_of(READING_COLORS, &self.reading_colors()));
     }
 
+    pub fn save_snippet(&self, old: Option<&Snippet>, new: &Snippet) -> std::io::Result<()> {
+        self.shared.save_snippet(old, new)
+    }
+
+    pub fn delete_snippet(&self, snippet: &Snippet) -> std::io::Result<()> {
+        self.shared.delete_snippet(snippet)
+    }
+
     /// Set one of the settings the terminals go by.
     fn set_shared(&self, key: &str, value: &str) {
         let mut config = self.config.borrow_mut();
         match key {
             "when_one_fails" => config.when_one_fails = value.to_string(),
+            "suggestions" => config.suggestions = value.to_string(),
+            "explanations" => config.explanations = value.to_string(),
             "newest_block" => config.newest_block = value.to_string(),
             _ => return,
         }
@@ -584,6 +598,16 @@ impl State {
                 let now = self.config.borrow().when_one_fails.clone();
                 self.set_shared("when_one_fails", next_of(WHEN_ONE_FAILS, &now));
             }
+            "terminal.suggestions" => self.set_shared("suggestions", text("value")),
+            "terminal.suggestions-next" => {
+                let now = self.config.borrow().suggestions.clone();
+                self.set_shared("suggestions", next_of(ON_OFF, &now));
+            }
+            "terminal.explanations" => self.set_shared("explanations", text("value")),
+            "terminal.explanations-next" => {
+                let now = self.config.borrow().explanations.clone();
+                self.set_shared("explanations", next_of(ON_OFF, &now));
+            }
             "terminal.newest-block" => self.set_shared("newest_block", text("value")),
             "terminal.newest-block-next" => {
                 let now = self.config.borrow().newest_block.clone();
@@ -607,6 +631,10 @@ impl State {
             Some(ArgValue::Number(value)) => usize::try_from(*value).unwrap_or(0),
             _ => 0,
         };
+        let text = |name: &str| match invocation.get(name) {
+            Some(ArgValue::Text(text)) => text.as_str(),
+            _ => "",
+        };
         match invocation.name() {
             "app.settings" => window.show_settings(),
             "window.new" => {
@@ -621,6 +649,27 @@ impl State {
             "terminal.paste" => window.focused_terminal().paste(),
             "terminal.previous-command" => window.focused_terminal().walk_history(true),
             "terminal.next-command" => window.focused_terminal().walk_history(false),
+            "terminal.complete" => window.focused_terminal().complete(),
+            "terminal.find-command" => window.focused_terminal().find_command(),
+            "terminal.help" => window.focused_terminal().show_help(),
+            "terminal.manual" => window.focused_terminal().open_manual(),
+            "snippet.new" => {
+                crate::snippets::ask(window, None, "");
+            }
+            "snippet.save" => {
+                let command = window.focused_terminal().command_to_save();
+                crate::snippets::ask(window, None, &command);
+            }
+            "snippet.edit" => {
+                let name = text("name");
+                let all = self.shared.snippets.borrow();
+                let old = all.iter().find(|it| it.name == name).cloned();
+                drop(all);
+                if old.is_some() {
+                    crate::snippets::ask(window, old, "");
+                }
+            }
+            "snippet.delete" => crate::snippets::delete(window, text("name")),
             "terminal.page-up" => window.focused_terminal().go_by_page(true),
             "terminal.page-down" => window.focused_terminal().go_by_page(false),
             "block.previous" => window.focused_terminal().go(true),

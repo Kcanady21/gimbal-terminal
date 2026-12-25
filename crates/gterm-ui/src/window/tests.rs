@@ -179,6 +179,83 @@ fn a_new_tab_opens_in_the_same_folder_next_to_the_current_one() {
     assert_eq!(rig.ready().current_folder(), glib::home_dir());
 }
 
+#[gtk::test]
+fn a_snippet_is_saved_changed_and_deleted() {
+    let rig = Rig::new();
+    let state = rig.ui.state().clone();
+    let all = || state.shared.snippets.borrow().clone();
+    let page = crate::snippets::page(&rig.ui);
+    let rows = || {
+        let list = page.last_child().expect("the list");
+        list.observe_children().n_items()
+    };
+    assert_eq!(rows(), 1, "a line that says there are none");
+
+    let can_save = |form: &crate::snippets::Form| form.dialog.is_response_enabled("save");
+    let answer = |form: &crate::snippets::Form, response: &str| {
+        form.dialog.emit_by_name::<()>("response", &[&response]);
+        form.dialog.force_close();
+    };
+    let form = crate::snippets::ask(&rig.ui, None, "echo {{what}}");
+    assert!(!can_save(&form), "it has no name yet");
+    form.name.set_text(" Say it ");
+    assert!(can_save(&form));
+    form.command.set_text(" ");
+    assert!(!can_save(&form));
+    form.command.set_text("echo {{what}}");
+    answer(&form, "save");
+    form.name.set_text("Another");
+    let form = crate::snippets::ask(&rig.ui, None, "ls");
+    form.name.set_text("Say it");
+    assert!(!can_save(&form), "there is one with this name");
+    form.name.set_text("List");
+    answer(&form, "save");
+    let names: Vec<String> = all().into_iter().map(|it| it.name).collect();
+    assert_eq!(names, ["Say it", "List"]);
+    assert_eq!(rows(), 2, "the page goes along");
+
+    let old = all()[0].clone();
+    let form = crate::snippets::ask(&rig.ui, Some(old), "");
+    assert_eq!(form.name.text(), "Say it");
+    assert!(can_save(&form), "its own name isn't taken");
+    form.name.set_text("Say more");
+    answer(&form, "cancel");
+    assert_eq!(all()[0].name, "Say it");
+    let form = crate::snippets::ask(&rig.ui, Some(all()[0].clone()), "");
+    form.name.set_text("Say more");
+    answer(&form, "save");
+    assert_eq!((all()[0].name.as_str(), all().len()), ("Say more", 2));
+
+    let delete = || Invocation::new("snippet.delete").arg("name", "Say more".to_string());
+    state.dispatch(Caller::Ui, delete());
+    assert_eq!(rig.answer("cancel"), "echo what");
+    assert_eq!(all().len(), 2);
+    state.dispatch(Caller::Ui, delete());
+    rig.answer("close");
+    assert_eq!((all().len(), rows()), (1, 1));
+    state.dispatch(Caller::Ui, delete());
+    assert!(rig.dialog().is_none(), "it's gone");
+}
+
+#[gtk::test]
+fn the_panel_opens_for_the_focused_terminal_and_closes_with_the_keyboard() {
+    let rig = Rig::new();
+    let first = rig.ready();
+    rig.command("terminal.find-command");
+    assert!(first.is_finding() && first.has_keyboard());
+    // Another pane gets the keyboard, and the panel goes.
+    rig.command("split.new-tile");
+    let second = rig.ready();
+    wait("the keyboard", || second.has_keyboard());
+    assert!(!second.is_finding());
+    rig.command("terminal.find-command");
+    assert!(second.is_finding());
+    // A program that takes the whole terminal takes it from the panel, too.
+    second.run("printf '\\e[?1049h'; read x");
+    wait("the program", || second.is_full_screen());
+    assert!(!second.is_finding());
+}
+
 /// Kyle, Dec 25: the + button must make a tab, not a pane of the group.
 #[gtk::test]
 fn a_new_tab_is_a_tab_even_while_a_split_shows() {

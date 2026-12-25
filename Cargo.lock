@@ -452,6 +452,7 @@ name = "gterm-engine"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "gterm-core",
  "pkg-config",
  "rustix",
 ]

@@ -188,6 +188,82 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "terminal.complete",
+        summary: "Complete the word at the cursor, in the command box.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "terminal.find-command",
+        summary: "Find a command among the snippets, in the history and in the examples.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "terminal.help",
+        summary: "Show examples for the command in the box.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "terminal.manual",
+        summary: "Open the manual of the command in the box.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "terminal.suggestions",
+        summary: "Choose whether the rest of a command from the history is shown.",
+        args: &[ArgSpec {
+            name: "value",
+            kind: ArgKind::Choice(crate::config::ON_OFF),
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "terminal.suggestions-next",
+        summary: "Show the rest of a command from the history, or not.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "terminal.explanations",
+        summary: "Choose whether the command being written is explained.",
+        args: &[ArgSpec {
+            name: "value",
+            kind: ArgKind::Choice(crate::config::ON_OFF),
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "terminal.explanations-next",
+        summary: "Explain the command being written, or not.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "snippet.save",
+        summary: "Save a command as a snippet: the one in the box, or else the marked one.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "snippet.new",
+        summary: "Write a new snippet.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "snippet.edit",
+        summary: "Change a snippet.",
+        args: &[ArgSpec {
+            name: "name",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "snippet.delete",
+        summary: "Delete a snippet.",
+        args: &[ArgSpec {
+            name: "name",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
         name: "terminal.when-one-fails",
         summary: "Choose what happens to a list of commands when one of them fails.",
         args: &[ArgSpec {
@@ -522,7 +598,15 @@ pub fn bindable_commands() -> Vec<&'static str> {
 /// The commands that are only about the command box. A running program gets
 /// their keys, as it gets every key that is no shortcut.
 pub fn is_for_the_box(name: &str) -> bool {
-    matches!(name, "terminal.previous-command" | "terminal.next-command")
+    matches!(
+        name,
+        "terminal.previous-command"
+            | "terminal.next-command"
+            | "terminal.complete"
+            | "terminal.find-command"
+            | "terminal.help"
+            | "terminal.manual"
+    )
 }
 
 /// The commands that are about the list of blocks. A full-screen program hides

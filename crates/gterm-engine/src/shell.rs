@@ -44,7 +44,16 @@ impl Token {
 
     /// The file bash starts with.
     pub fn startup(&self) -> String {
-        include_str!("markers.bash").replace("@TOKEN@", &self.0)
+        let pipes = self.pipes().to_string_lossy().replace('\'', "'\\''");
+        [include_str!("markers.bash"), include_str!("words.bash")]
+            .concat()
+            .replace("@TOKEN@", &self.0)
+            .replace("@PIPE@", &format!("'{pipes}'"))
+    }
+
+    /// Where the pipes for its questions are, without the ending of their names.
+    pub fn pipes(&self) -> PathBuf {
+        runtime_folder().join(format!("gimbal-terminal-{}", self.0))
     }
 
     /// Read an OSC's content as one of this shell's markers.
@@ -71,14 +80,18 @@ impl Token {
 /// The start-up file on disk, for as long as bash needs it.
 pub struct StartupFile(PathBuf);
 
+/// A folder of the person's own that is empty after a restart.
+fn runtime_folder() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|folder| folder.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 impl StartupFile {
     /// Write it where only this person can read it.
     pub fn write(token: &Token) -> io::Result<Self> {
-        let folder = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|folder| folder.is_dir())
-            .unwrap_or_else(std::env::temp_dir);
-        let path = folder.join(format!("gimbal-terminal-{}.bash", token.0));
+        let path = runtime_folder().join(format!("gimbal-terminal-{}.bash", token.0));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)

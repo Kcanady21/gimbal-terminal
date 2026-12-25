@@ -229,6 +229,19 @@ impl TerminalTile {
         }
     }
 
+    /// The command a snippet is made of: what is in the box, or else the one that is
+    /// meant.
+    pub fn command_to_save(&self) -> String {
+        let acting_on = self.acting_on.get();
+        if acting_on.is_none() && !self.box_text().trim().is_empty() {
+            return self.box_as_snippet();
+        }
+        let command = self
+            .meant()
+            .and_then(|id| self.output.text_of(id, What::Command));
+        snippets::from_command(&command.unwrap_or_default())
+    }
+
     pub fn fold_block(&self) {
         if let Some(id) = self.meant() {
             self.output.fold(id);
@@ -291,7 +304,7 @@ impl TerminalTile {
 }
 
 /// A folder as a person writes it.
-fn short(folder: &Path) -> String {
+pub(super) fn short(folder: &Path) -> String {
     match folder.strip_prefix(glib::home_dir()) {
         Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
         Ok(rest) => format!("~/{}", rest.display()),

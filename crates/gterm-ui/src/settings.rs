@@ -17,7 +17,8 @@ use crate::title_bar::compositor_draws_title_bars;
 use crate::window::TerminalWindow;
 use gterm_core::command::{Caller, Invocation};
 use gterm_core::config::{
-    FAILS_GO_ON, FAILS_STOP, NEWEST_BOTTOM, NEWEST_TOP, READING_GRAY, READING_PAPER, READING_THEME,
+    FAILS_GO_ON, FAILS_STOP, NEWEST_BOTTOM, NEWEST_TOP, OFF, ON, READING_GRAY, READING_PAPER,
+    READING_THEME,
 };
 
 /// The dialog's design width and height at scale 1.00. Both are clamped to the
@@ -26,9 +27,10 @@ const DESIGN_W: f64 = 820.0;
 const DESIGN_H: f64 = 640.0;
 
 /// The pages in order, by the stack's name and the switcher's label.
-const PAGES: [(&str, &str); 3] = [
+const PAGES: [(&str, &str); 4] = [
     ("appearance", "Appearance"),
     ("window", "Window"),
+    ("snippets", "Snippets"),
     ("shortcuts", "Shortcuts"),
 ];
 
@@ -66,12 +68,23 @@ pub fn show(ui: &Rc<TerminalWindow>) -> adw::Dialog {
     appearance.box_.append(&section_label("Commands"));
     appearance.box_.append(&newest_row(ui));
     appearance.box_.append(&fails_row(ui));
+    appearance.box_.append(&on_off_row(
+        ui,
+        "Suggest from the History",
+        "terminal.suggestions",
+    ));
+    appearance
+        .box_
+        .append(&on_off_row(ui, "Explain Commands", "terminal.explanations"));
     appearance.box_.append(&section_label("Fonts"));
     appearance.box_.append(&font_row(ui, false));
     appearance.box_.append(&font_row(ui, true));
 
     let window_page = page(scale);
     window_page.box_.append(&title_bar_page(ui));
+
+    let snippets_page = page(scale);
+    snippets_page.box_.append(&crate::snippets::page(ui));
 
     let (shortcut_body, editor_shortcuts, keys) = shortcuts::page(ui);
     dialog.add_controller(keys);
@@ -90,6 +103,7 @@ pub fn show(ui: &Rc<TerminalWindow>) -> adw::Dialog {
 
     stack.add_titled(&appearance.scroller, Some("appearance"), "Appearance");
     stack.add_titled(&window_page.scroller, Some("window"), "Window");
+    stack.add_titled(&snippets_page.scroller, Some("snippets"), "Snippets");
     stack.add_titled(&shortcut_page, Some("shortcuts"), "Shortcuts");
     toolbar.set_content(Some(&stack));
     dialog.set_child(Some(&toolbar));
@@ -268,6 +282,21 @@ fn fails_row(ui: &Rc<TerminalWindow>) -> gtk::Box {
         |value| Invocation::new("terminal.when-one-fails").arg("value", value),
     );
     row("When One of Several Fails", &segmented)
+}
+
+/// Something that is shown while a command is written.
+fn on_off_row(ui: &Rc<TerminalWindow>, label: &str, command: &'static str) -> gtk::Box {
+    let config = ui.state().config();
+    let current = if command == "terminal.suggestions" {
+        config.suggestions.clone()
+    } else {
+        config.explanations.clone()
+    };
+    drop(config);
+    let segmented = segments(ui, &[(ON, "On"), (OFF, "Off")], &current, move |value| {
+        Invocation::new(command).arg("value", value)
+    });
+    row(label, &segmented)
 }
 
 /// One font override as a font button plus **Desktop default**.

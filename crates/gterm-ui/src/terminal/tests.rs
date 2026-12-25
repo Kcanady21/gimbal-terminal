@@ -7,6 +7,8 @@
 use super::*;
 use gterm_engine::blocks::Kind;
 
+mod typing;
+
 /// A tile in a window of its own, on the test's private display.
 struct Rig {
     tile: Rc<TerminalTile>,
@@ -52,7 +54,13 @@ impl Rig {
         ));
         std::fs::create_dir(&folder).expect("a scratch folder");
         let config = Config::default();
-        let shared = Shared::new(Look::new(&config), History::nowhere(), &config);
+        let shared = Shared::new(
+            Look::new(&config),
+            History::nowhere(),
+            crate::help::tests::help_in(&folder),
+            Some(folder.join("snippets.toml")),
+            &config,
+        );
         let tile = TerminalTile::new(1, Start::shell(&folder), &shared);
         let notices = Rc::new(RefCell::new(Vec::new()));
         let heard = notices.clone();
@@ -497,11 +505,14 @@ fn only_blocks_in_view_have_a_picture() {
 #[gtk::test]
 fn a_quiet_programs_output_is_made_smaller_while_it_runs() {
     let rig = Rig::new();
+    // The compositor gives the window its size in a moment, and wider is bigger.
+    pass(Duration::from_millis(150));
     rig.send("seq 50000; read x; echo more; read x");
+    // The test says when a second has passed. The output can take longer than one.
+    wait("the start", || rig.tile.clock.borrow().is_some());
+    rig.tile.stop_clock();
     wait("the output", || rig.running_text().ends_with("50000"));
     let memory = || rig.with(|session| session.running().map_or(0, |it| it.screen.memory()));
-    // The test says when a second has passed.
-    rig.tile.stop_clock();
     rig.tile.heard_before.set(0);
     let before = memory();
     rig.tile.a_second_passed(); // it has printed a lot in this one
