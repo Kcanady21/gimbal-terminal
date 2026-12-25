@@ -72,6 +72,8 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("tab.previous", &["<Control>Page_Up"]),
     ("terminal.copy", &["<Control><Shift>c", "<Control>Insert"]),
     ("terminal.paste", &["<Control><Shift>v", "<Shift>Insert"]),
+    ("terminal.previous-command", &["<Control>Up"]),
+    ("terminal.next-command", &["<Control>Down"]),
     (
         "view.text-zoom-in",
         &["<Control>equal", "<Control>plus", "<Control>KP_Add"],

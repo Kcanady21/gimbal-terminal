@@ -176,14 +176,17 @@ pub fn rotate(path: &Path) -> std::io::Result<()> {
     fs::rename(path, &old)
 }
 
-/// Open this run's log and write the header line.
-pub fn init_primary() {
+/// Open this run's log and write the header line. A run beside another one
+/// adds to that one's log, and must not move it away.
+pub fn init_primary(beside_another: bool) {
     start();
     let Some(path) = log_path() else {
         crate::log!("log", "no XDG_STATE_HOME or HOME; logging to stderr only");
         return;
     };
-    let _ = rotate(&path);
+    if !beside_another {
+        let _ = rotate(&path);
+    }
     match open_log(&path) {
         Ok(file) => {
             *bytes() = file.metadata().map(|meta| meta.len()).unwrap_or(0);

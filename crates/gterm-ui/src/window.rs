@@ -11,7 +11,7 @@ mod menus;
 pub mod tests;
 
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -22,7 +22,7 @@ use crate::header::Header;
 use crate::look::blur::Blur;
 use crate::look::tokens::{DEFAULT_H, DEFAULT_W, scaled};
 use crate::split::{SplitView, TileInfo};
-use crate::terminal::{Notice, TerminalTile};
+use crate::terminal::{Notice, Start, TerminalTile};
 use crate::title_bar::{
     TitleBarShell, WindowDecoration, compositor_draws_title_bars, gtk_client_decorated,
     title_bar_shell, window_decoration,
@@ -71,8 +71,8 @@ fn id_of(terminal: &TerminalTile) -> TabId {
 }
 
 impl TerminalWindow {
-    /// A window with one terminal, in `folder`.
-    pub fn new(state: &Rc<State>, application: &adw::Application, folder: &Path) -> Rc<Self> {
+    /// A window with one terminal.
+    pub fn new(state: &Rc<State>, application: &adw::Application, start: Start) -> Rc<Self> {
         let scale = state.scale();
         let title_bar = state.title_bar_mode();
         let compositor_can_draw = compositor_draws_title_bars();
@@ -110,7 +110,12 @@ impl TerminalWindow {
         area.set_vexpand(true);
         root.append(&area);
 
-        let first = TerminalTile::new(state.next_tab_id(), folder, state.look.clone());
+        let first = TerminalTile::new(
+            state.next_tab_id(),
+            start,
+            state.look.clone(),
+            state.history.clone(),
+        );
         let ui = Rc::new(Self {
             blur: RefCell::new(Blur::attach(window.upcast_ref(), scale, state.opacity())),
             window,
@@ -294,6 +299,7 @@ impl TerminalWindow {
                     let _ = self.edit(|model| model.focus_tab(id));
                 }
             }
+            Notice::Menu(x, y) => self.terminal_menu(id, x, y),
             Notice::Over => {
                 // The terminal is telling us this itself, so it can't go yet.
                 let weak = Rc::downgrade(self);
@@ -616,9 +622,12 @@ impl TerminalWindow {
         self: &Rc<Self>,
         place: impl FnOnce(&mut workspace::Window, TabId) -> Result<(), WorkspaceError>,
     ) {
-        let folder = self.current_folder();
-        let terminal =
-            TerminalTile::new(self.state.next_tab_id(), &folder, self.state.look.clone());
+        let terminal = TerminalTile::new(
+            self.state.next_tab_id(),
+            Start::shell(&self.current_folder()),
+            self.state.look.clone(),
+            self.state.history.clone(),
+        );
         let id = id_of(&terminal);
         if let Err(error) = place(&mut self.model.borrow_mut(), id) {
             crate::log!("window", "no place for a new terminal: {error}");

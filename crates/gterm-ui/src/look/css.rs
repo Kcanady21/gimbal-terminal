@@ -182,7 +182,7 @@ window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimb
 /* The command box and the output share one type. */
 .gl-terminal-output, .gl-terminal-prompt {{ {mono_prefix}font-size: {editor_size}px; }}
 .gl-terminal-prompt {{ color: {OUTLINE}; margin-right: {gs}px; }}
-.gl-terminal-command {{ padding: {gs}px; border-bottom: {thin}px solid {OUTLINE}; }}
+.gl-terminal-command, .gl-terminal-note {{ padding: {gs}px; border-bottom: {thin}px solid {OUTLINE}; }}
 window.gimbal-look .gl-terminal.gl-reading-gray {{ background-color: {READING_GRAY_BG}; }}
 window.gimbal-look .gl-terminal.gl-reading-paper {{ background-color: {READING_PAPER_BG}; }}
 /* Reading colours own the terminal's whole surface: the fixed background is

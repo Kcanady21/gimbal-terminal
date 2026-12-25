@@ -26,8 +26,9 @@ use crate::window::TerminalWindow;
 use gterm_core::command::{self, Caller, Invocation};
 use gterm_core::config::{Config, default_shortcuts};
 
-const HINT: &str = "These keys work in Gimbal Terminal even while a program runs. A shortcut \
-                    your desktop already uses never reaches it, so pick another one.";
+const HINT: &str = "These keys work in Gimbal Terminal even while a program runs. Only Previous \
+                    and Next command are for the command box alone. A shortcut your desktop \
+                    already uses never reaches it, so pick another one.";
 
 const PRINTABLE_REFUSAL: &str = "Add Ctrl, Alt or Super to a letter or number.";
 const TAB_REFUSAL: &str = "Tab and Return need Ctrl, Alt or Super.";
@@ -173,6 +174,8 @@ pub const NAMES: &[(&str, &str)] = &[
     ("tab.previous", "Previous tab"),
     ("terminal.copy", "Copy"),
     ("terminal.paste", "Paste"),
+    ("terminal.previous-command", "Previous command"),
+    ("terminal.next-command", "Next command"),
     ("group.split", "Split the view"),
     ("group.close", "Close the split group"),
     ("split.new-tile", "New pane"),

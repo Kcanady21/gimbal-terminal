@@ -3,7 +3,7 @@
 //! One shell with its blocks: the part a tile talks to.
 
 use std::cell::RefCell;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,6 +34,8 @@ impl Screen for Terminal {
 pub struct Options {
     /// Where the shell starts. The home folder if this one is gone.
     pub folder: PathBuf,
+    /// A program and its arguments, to run in place of a shell.
+    pub program: Option<Vec<OsString>>,
     pub size: Size,
     pub colors: Colors,
     /// Set or, with `None`, removed for the shell. Tests set `HOME` here.
@@ -53,51 +55,88 @@ pub struct Session {
 }
 
 impl Session {
-    /// Start bash. Give what comes through the channel to [`Self::hear`].
+    /// Start bash, or the program. Give what comes through the channel to
+    /// [`Self::hear`]. A program is running from the first moment.
     pub fn start(options: Options) -> io::Result<(Self, async_channel::Receiver<FromShell>)> {
         let token = Token::random()?;
-        let startup = StartupFile::write(&token)?;
         let folder = if options.folder.is_dir() {
             options.folder
         } else {
             std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
         };
-        let mut command = Command::new(shell::program(std::env::var_os("SHELL")));
-        command
-            .arg("--rcfile")
-            .arg(startup.path())
-            .arg("-i")
-            .current_dir(&folder)
-            .env("TERM", TERM)
-            .env("COLORTERM", "truecolor")
-            .env("TERM_PROGRAM", "gimbal-terminal")
-            .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
-            // Another shell's hooks, exported, would run before ours exist.
-            .env_remove("PROMPT_COMMAND")
-            .env_remove("PS0")
-            // Set by the terminal Gimbal Terminal was started from, if any.
-            .env_remove("COLUMNS")
-            .env_remove("LINES");
-        for (name, value) in options.environment {
-            match value {
-                Some(value) => command.env(name, value),
-                None => command.env_remove(name),
-            };
-        }
-        let (pty, from_shell) = Pty::spawn(command, options.size)?;
+        let bash = shell::program(std::env::var_os("SHELL"));
+        let ready = |program: &OsStr| {
+            let mut command = Command::new(program);
+            command
+                .current_dir(&folder)
+                .env("TERM", TERM)
+                .env("COLORTERM", "truecolor")
+                .env("TERM_PROGRAM", "gimbal-terminal")
+                .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
+                // Set by the terminal Gimbal Terminal was started from, if any.
+                .env_remove("COLUMNS")
+                .env_remove("LINES");
+            for (name, value) in &options.environment {
+                match value {
+                    Some(value) => command.env(name, value),
+                    None => command.env_remove(name),
+                };
+            }
+            command
+        };
+        let mut startup = None;
+        let mut shown = None;
+        let (pty, from_shell) = match options.program.as_deref() {
+            Some([program, arguments @ ..]) => {
+                shown = Some(command_line(program, arguments));
+                let mut command = ready(program);
+                command.args(arguments);
+                match Pty::spawn(command, options.size) {
+                    // `-e "vim notes.txt"` is a command line in one piece.
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            && arguments.is_empty()
+                            && program.to_string_lossy().trim().contains(' ') =>
+                    {
+                        shown = Some(program.to_string_lossy().into_owned());
+                        let mut command = ready(bash.as_os_str());
+                        command.arg("-c").arg(program);
+                        Pty::spawn(command, options.size)?
+                    }
+                    started => started?,
+                }
+            }
+            _ => {
+                let file = StartupFile::write(&token)?;
+                let mut command = ready(bash.as_os_str());
+                command
+                    .arg("--rcfile")
+                    .arg(file.path())
+                    .arg("-i")
+                    // Another shell's hooks, exported, would run before ours
+                    // exist.
+                    .env_remove("PROMPT_COMMAND")
+                    .env_remove("PS0");
+                startup = Some(file);
+                Pty::spawn(command, options.size)?
+            }
+        };
         let fresh = Rc::new(RefCell::new((options.size, options.colors)));
         let next = fresh.clone();
-        let blocks = Blocks::new(&folder, move || {
+        let mut blocks = Blocks::new(&folder, move || {
             let (size, colors) = &*next.borrow();
             Terminal::new(*size, colors)
         });
+        if let Some(shown) = shown {
+            blocks.only_program(shown, Instant::now());
+        }
         Ok((
             Self {
                 pty,
                 token,
                 blocks,
                 fresh,
-                startup: Some(startup),
+                startup,
                 takes_paste: true,
             },
             from_shell,
@@ -248,6 +287,25 @@ impl Session {
     }
 }
 
+/// A program and its arguments as a person would type them, without the folder
+/// the program is in.
+fn command_line(program: &OsStr, arguments: &[OsString]) -> String {
+    let name = Path::new(program).file_name().unwrap_or(program);
+    std::iter::once(name)
+        .chain(arguments.iter().map(OsString::as_os_str))
+        .map(|word| {
+            let word = word.to_string_lossy();
+            let plain = |c: char| c.is_alphanumeric() || "%+,-./:=@_~".contains(c);
+            if !word.is_empty() && word.chars().all(plain) {
+                word.into_owned()
+            } else {
+                format!("'{}'", word.replace('\'', r"'\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// `unix-line-discard` in bash, whichever keys the person uses.
 const CONTROL_U: u8 = 0x15;
 
@@ -298,6 +356,7 @@ mod tests {
             std::fs::write(home.join(".inputrc"), inputrc).expect(".inputrc");
             let (session, from) = Session::start(Options {
                 folder: home.clone(),
+                program: None,
                 size: SIZE,
                 colors: Colors {
                     foreground: Rgb::default(),
@@ -681,5 +740,90 @@ mod tests {
         assert_eq!(block.exit, Some(130));
         let rows = block.screen.used_rows(false);
         assert!((50_000..=101_000).contains(&rows), "{rows}");
+    }
+
+    /// Run a program in place of a shell, to its end.
+    fn program(words: &[&str]) -> io::Result<(Session, Vec<Event>)> {
+        let (mut session, from) = Session::start(Options {
+            folder: "/usr".into(),
+            program: Some(words.iter().map(OsString::from).collect()),
+            size: SIZE,
+            colors: Colors {
+                foreground: Rgb::default(),
+                background: Rgb::default(),
+                cursor: Rgb::default(),
+                palette: [Rgb::default(); 256],
+            },
+            environment: Vec::new(),
+        })?;
+        assert!(session.running().is_some(), "from the first moment");
+        let mut events = Vec::new();
+        let end = Instant::now() + Duration::from_secs(10);
+        while !session.is_over() {
+            assert!(Instant::now() < end, "it never ended");
+            match from.try_recv() {
+                Ok(message) => events.extend(session.hear(message)),
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        Ok((session, events))
+    }
+
+    #[test]
+    fn a_program_can_run_in_place_of_a_shell() {
+        let (session, events) =
+            program(&["sh", "-c", "pwd; echo \"$1\"; exit 3", "x", "a  b"]).expect("sh");
+        let block = &session.blocks()[0];
+        assert_eq!(block.screen.text(), "/usr\na  b");
+        assert_eq!(block.command, "sh -c 'pwd; echo \"$1\"; exit 3' x 'a  b'");
+        assert_eq!((block.exit, block.running), (Some(3), false));
+        assert_eq!(events, [Event::Finished(block.id), Event::Over(Some(3))]);
+        assert_eq!(session.blocks().len(), 1);
+    }
+
+    #[test]
+    fn a_command_line_in_one_piece_goes_through_the_shell() {
+        let (session, _) = program(&["echo one | tr o 0"]).expect("a command line");
+        assert_eq!(session.blocks()[0].screen.text(), "0ne");
+        assert_eq!(session.blocks()[0].command, "echo one | tr o 0");
+        // The whole path is not what a person would call it.
+        let sh = shell::program(None);
+        let whole = std::env::var_os("PATH")
+            .and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|folder| folder.join(&sh))
+                    .find(|file| file.is_file())
+            })
+            .expect("bash");
+        let whole = whole.to_str().expect("text");
+        let (session, _) = program(&[whole, "-c", "true"]).expect("bash");
+        assert_eq!(session.blocks()[0].command, "bash -c true");
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_is_an_error() {
+        let error = program(&["no-such-program"]).err().expect("an error");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        let error = program(&["/usr"]).err().expect("an error");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_command_with_a_space_in_front_stays_out_of_bashs_own_history() {
+        for (bashrc, expected) in [
+            ("", "echo kept\nexit\n"),
+            ("HISTCONTROL=erasedups", "echo kept\nexit\n"),
+            ("HISTCONTROL=ignoreboth", "echo kept\nexit\n"),
+        ] {
+            let mut bash = Bash::with(bashrc, "");
+            for command in [" echo secret", "echo kept", "exit"] {
+                bash.session.run(command);
+                bash.wait(command, |bash| {
+                    bash.session.is_waiting() || bash.session.is_over()
+                });
+            }
+            let file = std::fs::read_to_string(bash.home.join(".bash_history"));
+            assert_eq!(file.expect("bash wrote it"), expected, "{bashrc}");
+        }
     }
 }

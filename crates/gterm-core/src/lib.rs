@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What Gimbal Terminal decides without a window or a shell: its commands, its
-//! settings, its command line, and how tabs, groups and columns fit together.
+//! settings, its command line, the commands run before, and how tabs, groups and
+//! columns fit together.
 
 #![forbid(unsafe_code)]
 
@@ -13,4 +14,5 @@ pub mod cli;
 pub mod command;
 pub mod config;
 pub mod desktop_keys;
+pub mod history;
 pub mod workspace;

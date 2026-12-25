@@ -8,6 +8,7 @@ Comment=Run commands, each with its output in a block of its own
 Exec=gimbal-terminal
 Icon=io.github.kcanady21.GimbalTerminal-symbolic
 Terminal=false
+X-TerminalArgExec=-e
 Categories=GNOME;GTK;System;TerminalEmulator;
 Keywords=shell;prompt;command;commandline;cmd;bash;
 StartupNotify=true

@@ -29,7 +29,12 @@ use crate::look::scheme::Rgb;
 use crate::look::terminal::Inks;
 use crate::look::tokens::{GAP_S, LINE_MID, LINE_THIN, scaled};
 
+mod select;
+
 type OnKeyFrame = Box<dyn Fn(Instant)>;
+
+/// The first and last selected cell of a row.
+type Selected = Option<(u16, u16)>;
 
 /// What is kept for a block between frames.
 #[derive(Default)]
@@ -44,10 +49,12 @@ pub struct Known {
 #[derive(Default)]
 pub struct Shown {
     /// By the library's own name for a row, which stays with it.
-    rows: HashMap<RowId, Option<gsk::RenderNode>>,
+    rows: HashMap<RowId, (Selected, Option<gsk::RenderNode>)>,
     lines: Lines,
     /// The colours `rows` was painted in.
     colors: Option<Colors>,
+    /// How wide the command in its heading is.
+    heading_width: f64,
 }
 
 /// How the last frames went, for the log.
@@ -128,6 +135,7 @@ mod imp {
         pub shown: RefCell<HashMap<u64, Shown>>,
         /// The view stays at the end as output comes.
         pub following: Cell<bool>,
+        pub selection: select::Selection,
         pub arranging: Cell<bool>,
         /// What an input method has not finished yet.
         pub preedit: RefCell<String>,
@@ -161,6 +169,7 @@ mod imp {
                 known: RefCell::default(),
                 shown: RefCell::default(),
                 following: Cell::new(true),
+                selection: select::Selection::default(),
                 arranging: Cell::default(),
                 preedit: RefCell::default(),
                 cursor_at: Cell::default(),
@@ -412,6 +421,24 @@ impl Output {
         })
     }
 
+    /// Where a point of this widget is on the running program's screen, in
+    /// cells. Negative above or left of it.
+    pub fn on_program(&self, session: &Session, x: f64, y: f64) -> Option<(f64, f64)> {
+        let sizes = self.sizes();
+        let block = session.running()?;
+        let top = if session.is_full_screen() {
+            sizes.pad
+        } else {
+            let stack = self.imp().stack.borrow();
+            let place = stack.place(session.blocks().len() - 1)?;
+            place.rows_top + block.screen.history() as f64 * sizes.cell_height - self.value()
+        };
+        Some((
+            (x - sizes.pad) / sizes.cell_width,
+            (y - top) / sizes.cell_height,
+        ))
+    }
+
     // ----- scrolling ------------------------------------------------------
 
     fn value(&self) -> f64 {
@@ -428,8 +455,10 @@ impl Output {
         }
         let height = self.imp().stack.borrow().height;
         let at_end = stack::is_at_end(self.value(), height, f64::from(self.height()));
-        self.imp().following.set(at_end);
+        let dragging = self.imp().selection.is_dragging();
+        self.imp().following.set(at_end && !dragging);
         self.arrange();
+        self.select_to_pointer();
     }
 
     /// Go to the end and stay there.
@@ -578,8 +607,9 @@ impl Output {
         }
     }
 
-    /// A block has finished. Compress its scrollback a little at a time,
-    /// whenever nothing else is going on: 100,000 lines go from 87 MB to 2 MB.
+    /// A block has finished, or its program is quiet. Compress its scrollback a
+    /// little at a time, whenever nothing else is going on: 100,000 lines go
+    /// from 87 MB to 2 MB.
     /// Reading or resizing it expands it again, so this also runs when a block
     /// leaves the view.
     pub fn compress_later(&self, id: u64) {
@@ -616,8 +646,7 @@ impl Output {
         let block = blocks
             .binary_search_by_key(&id, |block| block.id)
             .ok()
-            .map(|index| &mut blocks[index])
-            .filter(|block| !block.running);
+            .map(|index| &mut blocks[index]);
         let more = block.is_some_and(|block| {
             let end = Instant::now() + Duration::from_micros(500);
             while Instant::now() < end {
@@ -735,6 +764,14 @@ impl Output {
         command.set_width((room * f64::from(pango::SCALE)) as i32);
 
         let line_top = top + self.on_pixel((sizes.header - f64::from(kind.cell_height)) / 2.0);
+        let width = f64::from(command.pixel_size().0);
+        if let Some(shown) = self.imp().shown.borrow_mut().get_mut(&block.id) {
+            shown.heading_width = width;
+        }
+        if self.imp().selection.has_heading(block.id) {
+            let marked = rect(sizes.pad, line_top, width, f64::from(kind.cell_height));
+            snapshot.append_color(&rgba(inks.selection, 1.0), &marked);
+        }
         for (layout, x, color) in [
             (&command, sizes.pad, rgba(inks.foreground, 1.0)),
             (&words, sizes.pad + space - words_width, quiet),
@@ -769,9 +806,11 @@ impl Output {
         if shown.colors != Some(colors) {
             *shown = Shown {
                 colors: Some(colors),
+                heading_width: shown.heading_width,
                 ..Shown::default()
             };
         }
+        let marked = rgba(self.inks().selection, 1.0);
         let cursor = picture.cursor().filter(|_| running);
         let mut under_cursor = None;
         let Shown {
@@ -789,9 +828,13 @@ impl Output {
             if cursor.is_some_and(|cursor| i32::from(cursor.row) == row.y) {
                 under_cursor = Some((index, row.runs()));
             }
+            let selected = row.selected();
             let node = match known.remove(&row.id) {
-                Some(node) if !row.changed => node,
-                _ => lines.get(row.runs(), |runs| paint(runs, kind, &colors)),
+                Some((was, node)) if !row.changed && was == selected => node,
+                _ => match selected {
+                    None => lines.get(row.runs(), |runs| paint(runs, kind, &colors, None)),
+                    Some(cells) => paint(&row.runs(), kind, &colors, Some((cells, marked))),
+                },
             };
             if let Some(node) = &node {
                 snapshot.save();
@@ -799,7 +842,7 @@ impl Output {
                 snapshot.append_node(node);
                 snapshot.restore();
             }
-            kept.insert(row.id, node);
+            kept.insert(row.id, (selected, node));
         });
         *known = kept;
         lines.frame_done();
@@ -959,8 +1002,14 @@ fn cells_of(runs: &[Run], column: u16, text: &str) -> u16 {
         })
 }
 
-/// Draw one row at the origin. None when it shows nothing.
-fn paint(runs: &[Run], kind: &Type, colors: &Colors) -> Option<gsk::RenderNode> {
+/// Draw one row at the origin, with these cells in the colour of a selection.
+/// None when it shows nothing.
+fn paint(
+    runs: &[Run],
+    kind: &Type,
+    colors: &Colors,
+    selected: Option<((u16, u16), gdk::RGBA)>,
+) -> Option<gsk::RenderNode> {
     let snapshot = gtk::Snapshot::new();
     // All the backgrounds, and then all the text. GTK draws many things of one
     // kind at once, and going back and forth for each cell takes three times as
@@ -976,10 +1025,36 @@ fn paint(runs: &[Run], kind: &Type, colors: &Colors) -> Option<gsk::RenderNode> 
             snapshot.append_color(&paper, &graphene::Rect::new(x, 0.0, wide, kind.cell_height));
         }
     }
+    if let Some(((first, last), marked)) = selected {
+        let x = f32::from(first) * kind.cell_width;
+        let wide = f32::from(last + 1 - first) * kind.cell_width;
+        let bounds = graphene::Rect::new(x, 0.0, wide, kind.cell_height);
+        snapshot.append_color(&marked, &bounds);
+    }
     for (run, look) in runs.iter().zip(&looks) {
-        if !run.style.invisible() {
-            kind.draw_text(&snapshot, run, &look.ink);
-            kind.draw_lines(&snapshot, run, &look.ink, &look.under);
+        if run.style.invisible() {
+            continue;
+        }
+        let draw = |run: &Run, ink: &gdk::RGBA, under: &gdk::RGBA| {
+            kind.draw_text(&snapshot, run, ink);
+            kind.draw_lines(&snapshot, run, ink, under);
+        };
+        match selected {
+            // Text that was chosen for a background of its own can't be read
+            // on this one.
+            Some(((first, last), _)) if look.paper.is_some() => {
+                let plain = color(colors.foreground);
+                for (columns, ink, under) in [
+                    (0..first, &look.ink, &look.under),
+                    (first..last + 1, &plain, &plain),
+                    (last + 1..u16::MAX, &look.ink, &look.under),
+                ] {
+                    if let Some(part) = run.part(columns) {
+                        draw(&part, ink, under);
+                    }
+                }
+            }
+            _ => draw(run, &look.ink, &look.under),
         }
     }
     snapshot.to_node()

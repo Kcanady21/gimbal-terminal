@@ -6,6 +6,8 @@
 
 use std::ops::Range;
 
+use gterm_engine::select::Cell;
+
 /// The sizes the list is built from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sizes {
@@ -27,6 +29,16 @@ pub struct Place {
     pub rows_top: f64,
     pub rows: usize,
     pub bottom: f64,
+}
+
+/// The character nearest to a point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spot {
+    pub block: usize,
+    /// None on the block's heading.
+    pub cell: Option<Cell>,
+    /// The point is on the right half of it, or past it.
+    pub after: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -82,6 +94,37 @@ impl Stack {
             .map(|place| (index, value - place.top))
     }
 
+    /// What is at a point, `y` from the top of the list. Beside a row it's the
+    /// row's first or last character, and between two blocks the last one
+    /// above. `block` gives a block's columns, and how wide its heading is.
+    pub fn spot(
+        &self,
+        x: f64,
+        y: f64,
+        sizes: &Sizes,
+        block: impl Fn(usize) -> (u16, f64),
+    ) -> Option<Spot> {
+        let above = self.places.partition_point(|place| place.top <= y);
+        let index = above.saturating_sub(1);
+        let place = self.places.get(index)?;
+        let (columns, heading) = block(index);
+        let x = x - sizes.pad;
+        let has_heading = place.rows_top > place.top;
+        let on_heading = |after: bool| Spot {
+            block: index,
+            cell: None,
+            after,
+        };
+        if has_heading && (y < place.rows_top || place.rows == 0) {
+            let after = above > 0 && (y >= place.rows_top || x >= heading / 2.0);
+            return Some(on_heading(after));
+        }
+        Some(Spot {
+            block: index,
+            ..spot_in(x, y - place.rows_top, place.rows, columns, sizes)
+        })
+    }
+
     /// The scroll position that brings an anchor back.
     pub fn at_anchor(&self, (index, offset): (usize, f64)) -> Option<f64> {
         self.places
@@ -99,6 +142,38 @@ impl Place {
             .max(0.0) as usize;
         let first = first.min(self.rows);
         first..last.clamp(first, self.rows)
+    }
+}
+
+/// What is at a point of `rows` rows of `columns` cells. Above them it's the
+/// first character, and below them the last.
+pub fn spot_in(x: f64, y: f64, rows: usize, columns: u16, sizes: &Sizes) -> Spot {
+    let last = Cell {
+        row: rows.saturating_sub(1),
+        column: columns.saturating_sub(1),
+    };
+    let row = y / sizes.cell_height;
+    let column = x / sizes.cell_width;
+    let (cell, after) = if row < 0.0 || rows == 0 {
+        (Cell::default(), false)
+    } else if row >= rows as f64 {
+        (last, true)
+    } else {
+        let row = row as usize;
+        if column < 0.0 {
+            (Cell { row, column: 0 }, false)
+        } else if column >= f64::from(columns) {
+            (Cell { row, ..last }, true)
+        } else {
+            let after = column.fract() >= 0.5;
+            let column = column as u16;
+            (Cell { row, column }, after)
+        }
+    };
+    Spot {
+        block: 0,
+        cell: Some(cell),
+        after,
     }
 }
 
@@ -209,6 +284,39 @@ mod tests {
         assert_eq!(cells(816.0, 516.0, 0.0, &SIZES), (80, 25));
         assert_eq!(cells(816.0, 516.0, 30.0, &SIZES), (80, 23));
         assert_eq!(cells(5.0, 5.0, 30.0, &SIZES), (2, 1));
+    }
+
+    #[test]
+    fn a_point_is_the_character_nearest_to_it() {
+        let stack = three();
+        // 40 columns, and headings 60 pixels wide.
+        let spot = |x, y| {
+            let spot = stack.spot(x, y, &SIZES, |_| (40, 60.0)).expect("a spot");
+            let cell = spot.cell.map(|cell| (cell.row, cell.column));
+            (spot.block, cell, spot.after)
+        };
+        assert_eq!(spot(8.0, 38.0), (0, Some((0, 0)), false));
+        assert_eq!(spot(27.0, 59.0), (0, Some((1, 1)), true), "its right half");
+        assert_eq!(spot(2.0, 59.0), (0, Some((1, 0)), false), "left of a row");
+        assert_eq!(spot(900.0, 59.0), (0, Some((1, 39)), true), "right of it");
+        assert_eq!(spot(8.0, 85.0), (0, Some((1, 39)), true), "between two");
+        assert_eq!(spot(37.0, 100.0), (1, None, false));
+        assert_eq!(spot(39.0, 100.0), (1, None, true));
+        assert_eq!(spot(20.0, 2.0), (0, None, false), "above them all");
+        assert_eq!(spot(8.0, 512.0), (2, Some((0, 0)), false), "no heading");
+        assert_eq!(
+            spot(8.0, 9000.0),
+            (2, Some((1, 39)), true),
+            "below them all"
+        );
+
+        let quiet = Stack::new([(true, 0), (true, 1)], &SIZES);
+        let under = quiet.spot(8.0, 45.0, &SIZES, |_| (40, 60.0));
+        assert_eq!(
+            under.map(|spot| (spot.cell, spot.after)),
+            Some((None, true))
+        );
+        assert_eq!(Stack::default().spot(1.0, 1.0, &SIZES, |_| (40, 0.0)), None);
     }
 
     #[test]

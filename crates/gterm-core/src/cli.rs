@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // After gimbal-text bdf9adb crates/gt-core/src/cli.rs
-//! The command line: `gimbal-terminal [OPTION…] [FOLDER]`.
+//! The command line: `gimbal-terminal [OPTION…] [FOLDER] [-e PROGRAM …]`.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -9,10 +9,15 @@ use std::path::{Path, PathBuf};
 pub const HELP: &str = "\
 Usage:
   gimbal-terminal [OPTION…] [FOLDER]
+  gimbal-terminal [FOLDER] -e PROGRAM [ARGUMENT…]
 
   Opens a window with a terminal in FOLDER, or in the folder you are in.
 
 Options:
+  -e PROGRAM …       Run this program in the window instead of a shell. The
+                     window closes when it ends, unless something went wrong.
+                     This command ends with the window, with the program's
+                     exit code.
   -h, --help         Show this help and exit
   -V, --version      Show the version and exit
 ";
@@ -39,6 +44,8 @@ pub struct CommandLine {
     pub help: bool,
     pub version: bool,
     pub folder: Option<PathBuf>,
+    /// What follows `-e`: a program and its arguments.
+    pub program: Option<Vec<OsString>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,9 +63,18 @@ impl std::error::Error for Error {}
 pub fn parse(args: &[OsString]) -> Result<CommandLine, Error> {
     let mut line = CommandLine::default();
     let mut only_folders = false;
-    for arg in args {
+    for (index, arg) in args.iter().enumerate() {
         let text = arg.to_string_lossy();
         match text.as_ref() {
+            "-e" if !only_folders => {
+                // Everything after it is the program's, whatever it looks like.
+                let program = args[index + 1..].to_vec();
+                if program.first().is_none_or(|name| name.is_empty()) {
+                    return Err(Error("-e needs a program to run".to_string()));
+                }
+                line.program = Some(program);
+                break;
+            }
             "--" if !only_folders => only_folders = true,
             "-h" | "--help" if !only_folders => line.help = true,
             "-V" | "--version" if !only_folders => line.version = true,
@@ -114,6 +130,21 @@ mod tests {
                 .contains("--nonsense")
         );
         assert!(line(&["a", "b"]).is_err());
+    }
+
+    #[test]
+    fn everything_after_e_is_the_programs() {
+        let words = |words: &[&str]| Some(words.iter().map(OsString::from).collect::<Vec<_>>());
+        let vim = line(&["-e", "vim", "--version", "-e", "a b"]).unwrap();
+        assert_eq!(vim.program, words(&["vim", "--version", "-e", "a b"]));
+        assert!(!vim.version && vim.folder.is_none());
+        let there = line(&["src", "-e", "htop"]).unwrap();
+        assert_eq!(
+            (there.folder, there.program),
+            (Some("src".into()), words(&["htop"]))
+        );
+        assert!(line(&["-e"]).is_err() && line(&["-e", ""]).is_err());
+        assert_eq!(line(&["--", "-e"]).unwrap().folder, Some("-e".into()));
     }
 
     #[test]

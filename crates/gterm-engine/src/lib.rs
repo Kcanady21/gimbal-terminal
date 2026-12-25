@@ -6,15 +6,18 @@
 //! - [`session`] is what a tile talks to.
 //! - [`blocks`] holds the rules for blocks, with no terminal in them.
 //! - [`shell`] starts bash with our markers, and [`pty`] runs it.
-//! - [`vt`] is one terminal and the picture drawn from it, and [`keys`] turns a
-//!   key press into bytes. Both stand on `sys`, the bindings to libghostty-vt.
+//! - [`vt`] is one terminal and the picture drawn from it, and [`select`] what is
+//!   selected in it. [`keys`] and [`mouse`] turn what the person does into bytes.
+//!   All four stand on `sys`, the bindings to libghostty-vt.
 //!
-//! `unsafe` is allowed in `sys`, `vt`, `keys` and `pty`, and nowhere else. No
-//! raw pointer leaves the crate.
+//! `unsafe` is allowed in those five and in `pty`, and nowhere else. No raw
+//! pointer leaves the crate.
 
 pub mod blocks;
 pub mod keys;
+pub mod mouse;
 pub mod pty;
+pub mod select;
 pub mod session;
 pub mod shell;
 mod sys;

@@ -34,6 +34,7 @@ const MARKER_BYTES: usize = 8192;
 const LONGEST_HOLD: Duration = Duration::from_secs(1);
 
 /// The DEC private modes asked about (modes.h).
+const MODE_FOCUS: u16 = 1004;
 const MODE_ALTERNATE_SCROLL: u16 = 1007;
 const MODE_BRACKETED_PASTE: u16 = 2004;
 const MODE_SYNCHRONIZED: u16 = 2026;
@@ -402,6 +403,11 @@ impl Terminal {
         unsafe { self.get(sys::data::MOUSE_TRACKING) }
     }
 
+    /// The program wants to know when its window gets and loses the focus.
+    pub fn wants_focus(&self) -> bool {
+        self.mode(MODE_FOCUS)
+    }
+
     /// The wheel should send arrow keys to a full-screen program.
     pub fn wheel_sends_arrows(&self) -> bool {
         self.full_screen() && !self.wants_mouse() && self.mode(MODE_ALTERNATE_SCROLL)
@@ -413,11 +419,17 @@ impl Terminal {
         unsafe { self.get(sys::data::TOTAL_ROWS) }
     }
 
+    /// The rows above the part the program draws on.
+    pub fn history(&self) -> usize {
+        self.total_rows()
+            .saturating_sub(usize::from(self.size.rows.max(1)))
+    }
+
     /// The rows from the top down to the last one with anything in it; with
     /// `cursor`, down to the cursor's at least.
     pub fn used_rows(&self, cursor: bool) -> usize {
         let rows = usize::from(self.size.rows.max(1));
-        let history = self.total_rows().saturating_sub(rows);
+        let history = self.history();
         let mut used = (0..rows)
             .rev()
             .find(|y| self.row_shows(*y as u32))
@@ -473,20 +485,25 @@ impl Terminal {
     /// Its text, scrollback included, with wrapped lines rejoined. Blank lines
     /// at the end are left out.
     pub fn text(&self) -> String {
-        self.format(false, true)
+        self.format(false, true, None)
     }
 
     /// The same with colour codes, as a program would print it.
     pub fn styled_text(&self) -> String {
-        self.format(true, true)
+        self.format(true, true, None)
     }
 
     /// The same as [`Self::text`], but one line for each row of the screen.
     pub fn row_text(&self) -> String {
-        self.format(false, false)
+        self.format(false, false, None)
     }
 
-    fn format(&self, styled: bool, unwrap: bool) -> String {
+    pub(crate) fn format(
+        &self,
+        styled: bool,
+        unwrap: bool,
+        only: Option<&sys::Selection>,
+    ) -> String {
         let (emit, extras) = (i32::from(styled), 0u32);
         let (mut formatter, mut ptr, mut len) = (null_mut(), null_mut(), 0);
         // SAFETY: the formatter is freed before the terminal can change or go,
@@ -501,6 +518,10 @@ impl Terminal {
             sys::ghostty_formatter_set(formatter, sys::format::EMIT, (&raw const emit).cast());
             sys::ghostty_formatter_set(formatter, sys::format::UNWRAP, (&raw const unwrap).cast());
             sys::ghostty_formatter_set(formatter, sys::format::EXTRAS, (&raw const extras).cast());
+            if let Some(only) = only {
+                let only = (&raw const *only).cast();
+                sys::ghostty_formatter_set(formatter, sys::format::SELECTION, only);
+            }
             let result = sys::ghostty_formatter_format_alloc(formatter, null(), &mut ptr, &mut len);
             let text = if result == sys::SUCCESS && len > 0 {
                 String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
@@ -589,9 +610,7 @@ impl Terminal {
         }
         const BOTTOM: i32 = 1;
         const ROW: i32 = 3;
-        let last = self
-            .total_rows()
-            .saturating_sub(usize::from(self.size.rows.max(1)));
+        let last = self.history();
         let scroll = sys::Scroll {
             tag: if top >= last { BOTTOM } else { ROW },
             value: sys::ScrollValue { row: top },
@@ -781,6 +800,26 @@ impl Run {
                 .map_or(self.text.len(), |(to, _)| *to as usize);
             (cell, &self.text[from as usize..to])
         })
+    }
+
+    /// The characters in these columns of the row, as a run of their own.
+    pub fn part(&self, columns: std::ops::Range<u16>) -> Option<Self> {
+        let mut part = Self {
+            style: self.style,
+            ..Self::default()
+        };
+        let mut all = self.characters().peekable();
+        while let Some((cell, text)) = all.next() {
+            let end = all.peek().map_or(self.width, |(next, _)| *next);
+            let column = self.column + cell;
+            if columns.contains(&column) {
+                if part.width == 0 {
+                    part.column = column;
+                }
+                part.push(text, end - cell);
+            }
+        }
+        (part.width > 0).then_some(part)
     }
 
     fn push(&mut self, text: &str, cells: u16) {
@@ -980,6 +1019,24 @@ impl Drop for Picture {
 }
 
 impl Row<'_> {
+    /// The first and last of its cells that are selected.
+    pub fn selected(&self) -> Option<(u16, u16)> {
+        let mut cells = sys::RowSelection {
+            size: size_of::<sys::RowSelection>(),
+            ..Default::default()
+        };
+        // SAFETY: the iterator is on this row for as long as `self` lives, and
+        // the struct's size is set.
+        let result = unsafe {
+            sys::ghostty_render_state_row_get(
+                self.picture.rows.as_ptr(),
+                sys::render::ROW_SELECTION,
+                (&raw mut cells).cast(),
+            )
+        };
+        (result == sys::SUCCESS).then_some((cells.start, cells.end))
+    }
+
     /// The row's cells, gathered into runs of one style.
     pub fn runs(&self) -> Vec<Run> {
         let picture = self.picture;
@@ -1157,7 +1214,7 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn colors() -> Colors {
@@ -1175,7 +1232,7 @@ mod tests {
         }
     }
 
-    fn size(cols: u16, rows: u16) -> Size {
+    pub(crate) fn size(cols: u16, rows: u16) -> Size {
         Size {
             cols,
             rows,
@@ -1184,7 +1241,7 @@ mod tests {
         }
     }
 
-    fn terminal(cols: u16, rows: u16, data: &str) -> Terminal {
+    pub(crate) fn terminal(cols: u16, rows: u16, data: &str) -> Terminal {
         let mut terminal = Terminal::new(size(cols, rows), &colors());
         terminal.write(data.as_bytes());
         terminal
@@ -1543,5 +1600,24 @@ mod tests {
             replies.starts_with("\x1b[?"),
             "but it does answer: {replies:?}"
         );
+    }
+
+    #[test]
+    fn a_part_of_a_run_keeps_its_characters_on_their_cells() {
+        let mut t = terminal(20, 4, "ab日本cd");
+        let rows = drawn(&mut t, 0);
+        let run = &rows[0].1[0];
+        assert_eq!(run.part(0..20).as_ref(), Some(run));
+        let part = run.part(1..5).expect("a part");
+        assert_eq!(
+            (part.column, part.width, part.text.as_str()),
+            (1, 5, "b日本")
+        );
+        let cells: Vec<_> = part.characters().collect();
+        assert_eq!(cells, [(0, "b"), (1, "日"), (3, "本")]);
+        let plain = run.part(6..8).expect("a part");
+        assert_eq!((plain.column, plain.text.as_str()), (6, "cd"));
+        assert!(plain.starts.is_empty());
+        assert_eq!(run.part(8..20), None);
     }
 }

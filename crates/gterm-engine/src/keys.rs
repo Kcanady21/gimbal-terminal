@@ -37,6 +37,10 @@ impl Mods {
         if on { Self(self.0 | other.0) } else { self }
     }
 
+    pub(crate) fn bits(self) -> u16 {
+        self.0
+    }
+
     pub fn has(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }

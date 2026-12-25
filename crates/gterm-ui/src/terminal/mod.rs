@@ -9,6 +9,7 @@
 mod boxes;
 mod input;
 mod output;
+mod pointer;
 mod stack;
 #[cfg(test)]
 pub mod tests;
@@ -16,14 +17,17 @@ mod text;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
+use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use sourceview5::prelude::*;
 
+use gterm_core::history::{History, Walk};
 use gterm_engine::blocks::Event;
 use gterm_engine::keys::{Action, Keys};
 use gterm_engine::pty::FromShell;
@@ -32,6 +36,7 @@ use gterm_engine::session::{Options, Session};
 use crate::look::Look;
 use input::Stroke;
 use output::Output;
+use pointer::Pointer;
 
 /// How long a command runs before it gets the keyboard. Most are over by then,
 /// so the focus stays put, and what is typed next goes into the box.
@@ -60,11 +65,15 @@ const ROOM: (u16, u16) = (20, 4);
 /// How long to wait for that much room. The pane may really be that small.
 const ROOM_AFTER: Duration = Duration::from_millis(100);
 
+/// A program that prints less than this in a second leaves time to make smaller
+/// what it printed before.
+const QUIET: u64 = 4096;
+
+/// Frames without a change after which the command box has settled.
+const SETTLED: u32 = 6;
+
 /// Lines the command box grows to before it scrolls.
 const BOX_LINES: i32 = 8;
-
-/// Rows for one step of the wheel in a full-screen program.
-const WHEEL_ROWS: usize = 3;
 
 /// What the window has to know about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,11 +82,43 @@ pub enum Notice {
     Titled,
     /// The person clicked into the tile.
     Focused,
+    /// The person asked for a menu, at this point of the output.
+    Menu(i32, i32),
     /// The shell has ended, and there is nothing to keep the tile for.
     Over,
 }
 
 type OnNotice = Box<dyn Fn(Notice)>;
+
+/// What runs in a terminal from the start.
+#[derive(Clone)]
+pub struct Start {
+    pub folder: PathBuf,
+    /// None for a shell.
+    pub program: Option<Program>,
+}
+
+impl Start {
+    pub fn shell(folder: &Path) -> Self {
+        Self {
+            folder: folder.to_path_buf(),
+            program: None,
+        }
+    }
+}
+
+/// `gimbal-terminal -e`: a program in place of a shell.
+#[derive(Clone)]
+pub struct Program {
+    pub arguments: Vec<OsString>,
+    /// Its exit code, once it has one.
+    pub exit: Rc<Cell<Option<i32>>>,
+}
+
+/// What a shell says for a program that isn't there, and for one it may not
+/// run.
+const NOT_FOUND: i32 = 127;
+const NOT_RUN: i32 = 126;
 
 pub struct TerminalTile {
     id: u64,
@@ -89,9 +130,16 @@ pub struct TerminalTile {
     command_scroller: gtk::ScrolledWindow,
     view: sourceview5::View,
     output: Output,
+    pointer: Pointer,
     look: Rc<Look>,
-    /// Where the shell starts.
-    folder: PathBuf,
+    start: Start,
+    /// Every terminal's commands, and the ones run in this one.
+    history: Rc<RefCell<History>>,
+    own_commands: RefCell<Vec<Rc<str>>>,
+    /// For how many more frames the box is watched after a change.
+    box_frames: Cell<u32>,
+    /// Going back through them, until a command runs.
+    walk: RefCell<Option<Walk>>,
     session: RefCell<Option<Rc<RefCell<Session>>>>,
     from_shell: RefCell<Option<async_channel::Receiver<FromShell>>>,
     environment: Environment,
@@ -109,11 +157,18 @@ pub struct TerminalTile {
     in_key_press: Cell<bool>,
     /// Bytes the shell has sent since the last block ended, for the log.
     heard: Cell<u64>,
+    /// How many of them there were a second ago, and when the running program's
+    /// output was last made smaller.
+    heard_before: Cell<u64>,
+    heard_small: Cell<u64>,
     /// Ticks once a second while a command runs, for its running time.
     clock: RefCell<Option<glib::SourceId>>,
     opened: Instant,
-    /// The shell could not be started. Don't try again at every new size.
+    /// Nothing could be started. Don't try again at every new size.
     failed: Cell<bool>,
+    /// A program ended badly, and what it said is still there to read. Enter
+    /// closes the tile.
+    waits_for_enter: Cell<bool>,
     /// A timer is set to start the shell in whatever room there is.
     wants_room: Cell<bool>,
     /// The shell has got as far as taking input, so its end closes the tile.
@@ -124,8 +179,8 @@ pub struct TerminalTile {
 }
 
 impl TerminalTile {
-    /// A tile whose shell starts in `folder`, once the tile has a size.
-    pub fn new(id: u64, folder: &Path, look: Rc<Look>) -> Rc<Self> {
+    /// A tile whose shell or program starts once the tile has a size.
+    pub fn new(id: u64, start: Start, look: Rc<Look>, history: Rc<RefCell<History>>) -> Rc<Self> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.add_css_class("gl-terminal");
         root.set_hexpand(true);
@@ -183,6 +238,21 @@ impl TerminalTile {
         frame.set_hexpand(true);
         frame.set_vexpand(true);
 
+        // There is nothing to type a command for.
+        let only_program = start.program.is_some();
+        command.set_visible(!only_program);
+        output.set_focusable(only_program);
+
+        let folder = &start.folder;
+        let names = start.program.as_ref().map_or_else(
+            || (title_for(folder), folder.display().to_string()),
+            |program| {
+                let name = Path::new(&program.arguments[0]);
+                let name = name.file_name().unwrap_or(name.as_os_str());
+                (name.to_string_lossy().into(), folder.display().to_string())
+            },
+        );
+        let environment = environment(folder);
         let tile = Rc::new(Self {
             id,
             frame,
@@ -191,13 +261,18 @@ impl TerminalTile {
             command_scroller,
             view,
             output,
+            pointer: Pointer::default(),
             look,
-            folder: folder.to_path_buf(),
+            start,
+            history,
+            own_commands: RefCell::default(),
+            box_frames: Cell::default(),
+            walk: RefCell::default(),
             session: RefCell::default(),
             from_shell: RefCell::default(),
-            environment: environment(folder),
+            environment,
             queue: RefCell::default(),
-            names: RefCell::new((title_for(folder), folder.display().to_string())),
+            names: RefCell::new(names),
             full_screen: Cell::default(),
             keys: RefCell::default(),
             held: RefCell::default(),
@@ -205,9 +280,12 @@ impl TerminalTile {
             im_text: RefCell::default(),
             in_key_press: Cell::default(),
             heard: Cell::default(),
+            heard_before: Cell::default(),
+            heard_small: Cell::default(),
             clock: RefCell::default(),
             opened: Instant::now(),
             failed: Cell::default(),
+            waits_for_enter: Cell::default(),
             wants_room: Cell::default(),
             was_usable: Cell::default(),
             retrying: Cell::default(),
@@ -244,16 +322,20 @@ impl TerminalTile {
             }
         });
 
-        // The text view scrolls to the cursor before the box has grown around a
-        // new line, and would stay there, with the first line out of sight.
-        // Nothing has to scroll before the box is as high as it gets.
+        // The text view scrolls to the cursor before the box has grown around new
+        // lines, in small steps that end too far down. Stop it where the last
+        // line is at the bottom of the box.
         let weak = self.command_scroller.downgrade();
         self.command_scroller
             .vadjustment()
             .connect_value_changed(move |adjustment| {
-                let highest = weak.upgrade().map_or(-1, |it| it.max_content_height());
-                if adjustment.value() > 0.0 && adjustment.upper() <= f64::from(highest) {
-                    adjustment.set_value(0.0);
+                let Some(scroller) = weak.upgrade() else {
+                    return;
+                };
+                let all = adjustment.upper();
+                let box_height = all.min(f64::from(scroller.max_content_height()));
+                if adjustment.value() > all - box_height {
+                    adjustment.set_value(all - box_height);
                 }
             });
 
@@ -266,7 +348,17 @@ impl TerminalTile {
             let Some(tile) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            let plain = !state.intersects(gtk::accelerator_get_default_mod_mask());
+            let held = state & gtk::accelerator_get_default_mod_mask();
+            // While nothing runs, Ctrl+C copies. The box does that for what is
+            // selected in it.
+            if key == gdk::Key::c
+                && held == gdk::ModifierType::CONTROL_MASK
+                && tile.output.has_selection()
+            {
+                tile.copy();
+                return glib::Propagation::Stop;
+            }
+            let plain = held.is_empty();
             if !plain || !matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) {
                 return glib::Propagation::Proceed;
             }
@@ -281,32 +373,35 @@ impl TerminalTile {
         });
         self.view.add_controller(enter);
 
-        // The keyboard goes where it is of use: to the program that is
-        // running, or else to the box.
-        let click = gtk::GestureClick::new();
+        let keys = gtk::EventControllerKey::new();
         let weak = Rc::downgrade(self);
-        click.connect_pressed(move |_, _, _, _| {
-            if let Some(tile) = weak.upgrade() {
-                tile.focus();
-                tile.notify(Notice::Focused);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            let enter = matches!(key, gdk::Key::Return | gdk::Key::KP_Enter);
+            match weak.upgrade() {
+                Some(tile) if enter && tile.waits_for_enter.get() => {
+                    tile.notify(Notice::Over);
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
             }
         });
-        self.output.add_controller(click);
+        self.output.add_controller(keys);
 
-        let wheel = gtk::EventControllerScroll::new(
-            gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
-        );
-        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        self.wire_pointer();
         let weak = Rc::downgrade(self);
-        wheel.connect_scroll(move |_, _, dy| {
-            let took = weak.upgrade().is_some_and(|tile| tile.wheel(dy));
-            if took {
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
+        self.view.buffer().connect_changed(move |_| {
+            if let Some(tile) = weak.upgrade() {
+                tile.keep_cursor_in_box();
             }
         });
-        self.output.add_controller(wheel);
+        let weak = Rc::downgrade(self);
+        self.view
+            .buffer()
+            .connect_has_selection_notify(move |buffer| {
+                if let Some(tile) = weak.upgrade().filter(|_| buffer.has_selection()) {
+                    tile.output.deselect();
+                }
+            });
 
         for widget in [
             self.view.upcast_ref::<gtk::Widget>(),
@@ -367,6 +462,16 @@ impl TerminalTile {
         self.frame.clone().upcast()
     }
 
+    /// Where its menu hangs.
+    pub fn output_widget(&self) -> gtk::Widget {
+        self.output.clone().upcast()
+    }
+
+    /// Whether there is something to copy.
+    pub fn has_selection(&self) -> bool {
+        self.output.has_selection() || self.view.buffer().has_selection()
+    }
+
     /// The folder it is in, or the command that runs.
     pub fn title(&self) -> String {
         self.names.borrow().0.clone()
@@ -380,7 +485,7 @@ impl TerminalTile {
     pub fn current_folder(&self) -> PathBuf {
         self.session()
             .map(|session| session.borrow().folder().to_path_buf())
-            .unwrap_or_else(|| self.folder.clone())
+            .unwrap_or_else(|| self.start.folder.clone())
     }
 
     /// What is running, if anything is.
@@ -404,7 +509,7 @@ impl TerminalTile {
 
     /// Put the keyboard where it is of use.
     pub fn focus(&self) {
-        if self.wants_keys() {
+        if self.wants_keys() || self.start.program.is_some() {
             self.output.grab_focus();
         } else {
             self.view.grab_focus();
@@ -459,11 +564,9 @@ impl TerminalTile {
 
     /// The output has a new size: the first starts the shell.
     fn sized(self: &Rc<Self>) {
-        let lines = BOX_LINES
-            * self
-                .output
-                .terminal_size(false)
-                .map_or(20, |size| i32::try_from(size.cell_height).unwrap_or(20));
+        // Whole lines, or the first one that shows is cut through.
+        let line = self.view.line_yrange(&self.view.buffer().start_iter()).1;
+        let lines = BOX_LINES * line.max(1);
         if self.command_scroller.max_content_height() != lines {
             self.command_scroller.set_max_content_height(lines);
             self.fit_box();
@@ -489,8 +592,10 @@ impl TerminalTile {
             }
             return;
         }
+        let program = self.start.program.as_ref();
         let options = Options {
-            folder: self.folder.clone(),
+            folder: self.start.folder.clone(),
+            program: program.map(|program| program.arguments.clone()),
             size,
             colors: self.look.terminal_inks().colors(),
             environment: self.environment.clone(),
@@ -499,17 +604,28 @@ impl TerminalTile {
             Ok((session, from_shell)) => {
                 crate::log!(
                     "terminal",
-                    "tile {} started a shell (session {}) at {}x{} in {}",
+                    "tile {} started a {} (session {}) at {}x{} in {}",
                     self.id,
+                    if program.is_some() {
+                        "program"
+                    } else {
+                        "shell"
+                    },
                     session.shell(),
                     size.cols,
                     size.rows,
-                    self.folder.display()
+                    self.start.folder.display()
                 );
+                let running = session.running().map(|block| block.id);
                 let session = Rc::new(RefCell::new(session));
                 *self.session.borrow_mut() = Some(session.clone());
                 self.output.set_session(session);
                 self.listen(from_shell);
+                if let Some(id) = running {
+                    self.was_usable.set(true);
+                    self.started(id);
+                    return;
+                }
                 let weak = Rc::downgrade(self);
                 glib::timeout_add_local_once(FIRST_PROMPT, move || {
                     if let Some(tile) = weak.upgrade() {
@@ -518,13 +634,61 @@ impl TerminalTile {
                 });
             }
             Err(error) => {
-                crate::log!("terminal", "cannot start a shell: {error}");
+                crate::log!("terminal", "tile {} cannot start: {error}", self.id);
                 self.failed.set(true);
+                if let Some(program) = program {
+                    let (code, reason) = why_not(&program.arguments[0], &error);
+                    program.exit.set(Some(code));
+                    eprintln!("{reason}");
+                    self.stay_until_enter(&reason);
+                    return;
+                }
                 self.command.set_sensitive(false);
                 let buffer = self.view.buffer();
                 buffer.set_text(&format!("The terminal could not start: {error}"));
             }
         }
+    }
+
+    /// Keep the line with the cursor in the box after its text has changed. GTK
+    /// scrolls there only once, by the height the box had before and by as much
+    /// of a paste as it had measured (gtk-4.22.4/gtk/gtktextview.c:4899).
+    fn keep_cursor_in_box(self: &Rc<Self>) {
+        if self.box_frames.replace(SETTLED) > 0 {
+            return; // it is at it
+        }
+        let weak = Rc::downgrade(self);
+        let before = Cell::new(0.0);
+        self.view.add_tick_callback(move |view, _| {
+            let Some(tile) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let adjustment = tile.command_scroller.vadjustment();
+            let all = adjustment.upper();
+            if before.replace(all) != all {
+                tile.box_frames.set(SETTLED);
+            }
+            let height = f64::from(tile.command_scroller.height());
+            let buffer = view.buffer();
+            let cursor = view.iter_location(&buffer.iter_at_mark(&buffer.get_insert()));
+            let (top, bottom) = (cursor.y(), cursor.y() + cursor.height());
+            let value = adjustment.value();
+            let shows = value
+                .max(f64::from(bottom) - height)
+                .min(f64::from(top))
+                .min(all - height)
+                .max(0.0);
+            if shows != value {
+                adjustment.set_value(shows);
+            }
+            let left = tile.box_frames.get() - 1;
+            tile.box_frames.set(left);
+            if left > 0 {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
     }
 
     /// The text has another size. A text view that needs more room asks for it,
@@ -540,6 +704,18 @@ impl TerminalTile {
             view.queue_resize();
             glib::ControlFlow::Break
         });
+    }
+
+    /// Leave everything there to be read, with this above it.
+    fn stay_until_enter(&self, reason: &str) {
+        let note = gtk::Label::new(Some(&format!("{reason} Press Enter to close.")));
+        note.add_css_class("gl-terminal-note");
+        note.set_xalign(0.0);
+        note.set_wrap(true);
+        self.waits_for_enter.set(true);
+        // This can come in the middle of a layout, which it would change.
+        let root = self.root.clone();
+        glib::idle_add_local_once(move || root.prepend(&note));
     }
 
     fn stop_waiting_for_prompt(self: &Rc<Self>) {
@@ -636,6 +812,13 @@ impl TerminalTile {
                     crate::log!("terminal", "tile {}: the shell ended ({exit:?})", self.id);
                     self.stop_clock();
                     self.command.set_sensitive(false);
+                    if let Some(program) = &self.start.program {
+                        program.exit.set(exit);
+                        if exit != Some(0) {
+                            self.stay_until_enter("It ended with an error.");
+                            continue;
+                        }
+                    }
                     // One that never got that far has something to say.
                     if self.was_usable.get() {
                         self.notify(Notice::Over);
@@ -645,6 +828,7 @@ impl TerminalTile {
         }
         let full_screen = session.borrow().is_full_screen();
         if self.full_screen.replace(full_screen) != full_screen {
+            self.output.deselect();
             self.fill_with_program(full_screen);
         }
     }
@@ -674,11 +858,27 @@ impl TerminalTile {
             let weak = Rc::downgrade(self);
             let clock = glib::timeout_add_seconds_local(1, move || {
                 if let Some(tile) = weak.upgrade() {
-                    tile.output.queue_draw();
+                    tile.a_second_passed();
                 }
                 glib::ControlFlow::Continue
             });
             *self.clock.borrow_mut() = Some(clock);
+        }
+    }
+
+    /// While a program runs: show its new running time, and see whether what it
+    /// has printed can be made smaller. That can be 155 MB, for days.
+    fn a_second_passed(&self) {
+        self.output.queue_draw();
+        let heard = self.heard.get();
+        let lately = heard.saturating_sub(self.heard_before.replace(heard));
+        if lately < QUIET && self.heard_small.replace(heard) != heard {
+            let running = self
+                .session()
+                .and_then(|session| session.borrow().running().map(|block| block.id));
+            if let Some(id) = running {
+                self.output.compress_later(id);
+            }
         }
     }
 
@@ -690,6 +890,9 @@ impl TerminalTile {
         }
         self.stop_clock();
         self.output.set_preedit("");
+        if self.start.program.is_some() {
+            return; // no box to go back to
+        }
         if self.output.is_focus() {
             self.view.grab_focus();
         }
@@ -734,7 +937,8 @@ impl TerminalTile {
     /// size reaches the program with the next layout.
     fn fill_with_program(&self, full_screen: bool) {
         let had_focus = self.view.is_focus();
-        self.command.set_visible(!full_screen);
+        self.command
+            .set_visible(!full_screen && self.start.program.is_none());
         if full_screen && had_focus {
             self.output.grab_focus();
         }
@@ -752,6 +956,8 @@ impl TerminalTile {
         let path = folder.display().to_string();
         let names = match self.command_line() {
             Some(command) => (command.clone(), format!("{command}\n{path}")),
+            // A program that ended badly keeps its name.
+            None if self.start.program.is_some() => return,
             None => (title_for(&folder), path),
         };
         if *self.names.borrow() != names {
@@ -773,9 +979,61 @@ impl TerminalTile {
         buffer.begin_user_action();
         buffer.delete(&mut start, &mut end);
         buffer.end_user_action();
+        self.remember(&text);
         self.queue.borrow_mut().push_back(text);
         self.output.follow();
         self.run_next();
+    }
+
+    /// Keep a command to come back to.
+    fn remember(&self, command: &str) {
+        self.walk.take();
+        let kept =
+            self.history
+                .borrow_mut()
+                .add(command, &self.current_folder(), SystemTime::now());
+        match kept {
+            Ok(Some(command)) => self.own_commands.borrow_mut().push(command),
+            Ok(None) => {}
+            Err(error) => crate::log!("history", "cannot write it: {error}"),
+        }
+    }
+
+    /// Put the command before this one in the box, or, not `back`, the one
+    /// after. Undo works on that as on anything else.
+    pub fn walk_history(&self, back: bool) {
+        if self.start.program.is_some() {
+            return;
+        }
+        let buffer = self.view.buffer();
+        let (mut start, mut end) = buffer.bounds();
+        let text = buffer.text(&start, &end, false);
+        let mut walk = self.walk.borrow_mut();
+        if walk.is_none() {
+            if !back {
+                return;
+            }
+            let mut history = self.history.borrow_mut();
+            let all = match history.commands() {
+                Ok(commands) => commands.as_slice(),
+                Err(error) => {
+                    crate::log!("history", "cannot read it: {error}");
+                    &[]
+                }
+            };
+            *walk = Some(Walk::new(&self.own_commands.borrow(), all, &text));
+        }
+        let Some(command) = walk.as_mut().and_then(|walk| walk.step(back, &text)) else {
+            return;
+        };
+        drop(walk);
+        buffer.begin_user_action();
+        buffer.delete(&mut start, &mut end);
+        buffer.insert(&mut start, &command);
+        buffer.end_user_action();
+        if !self.takes_keys() {
+            self.view.grab_focus();
+        }
     }
 
     /// Run the next command, if bash waits for one.
@@ -821,6 +1079,10 @@ impl TerminalTile {
         } else {
             Action::Repeat
         };
+        if pressed && !event.is_modifier() {
+            // What the program shows next may have nothing to do with it.
+            self.output.deselect();
+        }
         let stroke = Stroke::of(event, action);
         if let Some(at) = self.output.cursor_at() {
             self.im.set_cursor_location(&at);
@@ -897,8 +1159,12 @@ impl TerminalTile {
         }
     }
 
-    /// Copy what is selected in the box. The output can't be selected yet.
+    /// Copy what is selected, in the output or in the box.
     pub fn copy(&self) {
+        if let Some(text) = self.output.selected_text() {
+            self.output.clipboard().set_text(&text);
+            return;
+        }
         let buffer = self.view.buffer();
         if buffer.has_selection() {
             buffer.copy_clipboard(&self.view.clipboard());
@@ -907,7 +1173,11 @@ impl TerminalTile {
 
     /// Paste into the running program, or into the box.
     pub fn paste(self: &Rc<Self>) {
-        let clipboard = self.output.clipboard();
+        self.paste_from(&self.output.clipboard());
+    }
+
+    fn paste_from(self: &Rc<Self>, clipboard: &gdk::Clipboard) {
+        let clipboard = clipboard.clone();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let Ok(Some(text)) = clipboard.read_text_future().await else {
@@ -926,38 +1196,6 @@ impl TerminalTile {
             Some(session) => session.borrow_mut().paste(text),
             None => self.view.buffer().insert_at_cursor(text),
         }
-    }
-
-    /// The wheel over a full-screen program moves inside it. True if it was
-    /// used.
-    fn wheel(&self, dy: f64) -> bool {
-        let Some(session) = self.session() else {
-            return false;
-        };
-        let arrows = session
-            .borrow()
-            .running()
-            .is_some_and(|block| block.screen.wheel_sends_arrows());
-        if !arrows {
-            return false;
-        }
-        let key = if dy < 0.0 {
-            gdk::Key::Up
-        } else {
-            gdk::Key::Down
-        };
-        let stroke = Stroke {
-            action: Action::Press,
-            keycode: 0,
-            key,
-            mods: gdk::ModifierType::empty(),
-            consumed: gdk::ModifierType::empty(),
-            unshifted: None,
-        };
-        for _ in 0..WHEEL_ROWS {
-            self.stroke(&stroke, "");
-        }
-        true
     }
 }
 
@@ -990,6 +1228,19 @@ impl Drop for TerminalTile {
         self.im.set_client_widget(None::<&gtk::Widget>);
         self.output.forget_session();
         crate::log!("terminal", "tile {} closed", self.id);
+    }
+}
+
+/// Why a program could not be started, as an exit code and in words.
+fn why_not(program: &std::ffi::OsStr, error: &io::Error) -> (i32, String) {
+    let name = program.to_string_lossy();
+    match error.kind() {
+        io::ErrorKind::NotFound => (NOT_FOUND, format!("There is no program called “{name}”.")),
+        io::ErrorKind::PermissionDenied => (
+            NOT_RUN,
+            format!("“{name}” isn't a program that can be run."),
+        ),
+        _ => (NOT_RUN, format!("“{name}” could not be started: {error}.")),
     }
 }
 

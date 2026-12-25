@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // After gimbal-text bdf9adb crates/gt-ui/src/window.rs
-//! The right-click menus of a pill and of a pane's bar.
+//! The right-click menus of a pill, of a pane's bar and of a terminal.
 
 use std::rc::Rc;
 
@@ -98,6 +98,24 @@ impl TerminalWindow {
             ("Add Column", "split.add-column"),
         ] {
             menu.entry(label, true, move |ui| {
+                ui.focus_view(id);
+                run(ui, command);
+            });
+        }
+        menu.open();
+    }
+
+    /// The menu of a terminal's output.
+    pub fn terminal_menu(self: &Rc<Self>, id: TabId, x: i32, y: i32) {
+        let Some(terminal) = self.terminal(id) else {
+            return;
+        };
+        let menu = Menu::new(self, &terminal.output_widget(), x.into(), y.into());
+        for (label, command, enabled) in [
+            ("Copy", "terminal.copy", terminal.has_selection()),
+            ("Paste", "terminal.paste", true),
+        ] {
+            menu.entry(label, enabled, move |ui| {
                 ui.focus_view(id);
                 run(ui, command);
             });

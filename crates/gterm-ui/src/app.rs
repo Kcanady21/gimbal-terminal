@@ -15,6 +15,7 @@ use gtk::{gdk, gio};
 
 use crate::look::Look;
 use crate::shortcuts::same_accelerator;
+use crate::terminal::Start;
 use crate::window::TerminalWindow;
 use gterm_core::command::{self, ArgValue, Caller, Invocation};
 use gterm_core::config::{
@@ -24,6 +25,7 @@ use gterm_core::config::{
     TitleBarMode,
 };
 use gterm_core::desktop_keys::{self, KeyBind};
+use gterm_core::history::{self, History};
 use gterm_core::workspace::FocusDir;
 
 /// One step of each setting.
@@ -37,6 +39,7 @@ pub struct State {
     /// `None` in tests, which never write a person's settings.
     config_path: Option<PathBuf>,
     pub look: Rc<Look>,
+    pub history: Rc<RefCell<History>>,
     windows: RefCell<Vec<Rc<TerminalWindow>>>,
     last_focused: RefCell<Weak<TerminalWindow>>,
     next_tab_id: Cell<u64>,
@@ -78,7 +81,15 @@ impl State {
             config.reading_colors,
             config.shortcuts.len()
         );
+        // A test never reads the person's commands, or adds to them.
+        let history = if cfg!(test) {
+            History::nowhere()
+        } else {
+            let bash = gtk::glib::home_dir().join(".bash_history");
+            History::new(history::default_path(), Some(bash))
+        };
         let state = Rc::new(Self {
+            history: Rc::new(RefCell::new(history)),
             application: application.clone(),
             look: Look::new(&config),
             config: RefCell::new(config),
@@ -159,7 +170,9 @@ impl State {
             let keys = self.config.borrow().accelerators(name);
             let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
             self.set_accelerators(name, &keys);
-            parsed.extend(keys.iter().filter_map(|key| gtk::accelerator_parse(*key)));
+            if !command::is_for_the_box(name) {
+                parsed.extend(keys.iter().filter_map(|key| gtk::accelerator_parse(*key)));
+            }
         }
         *self.accelerators.borrow_mut() = parsed;
     }
@@ -169,8 +182,8 @@ impl State {
         self.application.set_accels_for_action(&action, keys);
     }
 
-    /// Whether this key press is a shortcut of the app. It is told apart as
-    /// GTK tells its own shortcuts (gtk-4.22.4/gtk/gtkshortcuttrigger.c).
+    /// Whether this key press is a shortcut of the app that a running program
+    /// doesn't get. It is told apart as GTK tells its own shortcuts (gtk-4.22.4/gtk/gtkshortcuttrigger.c).
     pub fn is_shortcut(&self, event: &gdk::KeyEvent) -> bool {
         self.accelerators
             .borrow()
@@ -419,9 +432,9 @@ impl State {
 
     // ----- windows --------------------------------------------------------
 
-    /// A new window with a terminal in `folder`.
-    pub fn new_window(self: &Rc<Self>, folder: &Path) -> Rc<TerminalWindow> {
-        let window = TerminalWindow::new(self, &self.application, folder);
+    /// A new window with one terminal.
+    pub fn new_window(self: &Rc<Self>, start: Start) -> Rc<TerminalWindow> {
+        let window = TerminalWindow::new(self, &self.application, start);
         self.register_window(&window);
         window.present();
         window
@@ -557,7 +570,7 @@ impl State {
         match invocation.name() {
             "app.settings" => window.show_settings(),
             "window.new" => {
-                self.new_window(&window.current_folder());
+                self.new_window(Start::shell(&window.current_folder()));
             }
             "tab.new" => window.new_tab(),
             "tab.close" => window.close_focused(),
@@ -566,6 +579,8 @@ impl State {
             "tab.move" => window.move_tab(number("from"), number("to")),
             "terminal.copy" => window.focused_terminal().copy(),
             "terminal.paste" => window.focused_terminal().paste(),
+            "terminal.previous-command" => window.focused_terminal().walk_history(true),
+            "terminal.next-command" => window.focused_terminal().walk_history(false),
             "group.split" => window.group_split(),
             "group.add-tab" => window.group_add_tab(number("index")),
             "group.close" => window.close_focused_group(),
@@ -632,6 +647,18 @@ mod tests {
         assert_eq!((state.opacity(), state.config().opacity), (0.6, 0.85));
         state.set_opacity(0.6);
         assert_eq!((state.opacity(), state.config().opacity), (0.6, 0.6));
+    }
+
+    #[gtk::test]
+    fn a_program_gets_the_keys_that_are_for_the_command_box() {
+        let ui = hidden_window();
+        let accelerators = ui.state().accelerators.borrow();
+        let kept = |key: &str| {
+            let key = gtk::accelerator_parse(key).expect("a key");
+            accelerators.contains(&key)
+        };
+        assert!(kept("<Control><Shift>v") && kept("<Control>Page_Up"));
+        assert!(!kept("<Control>Up") && !kept("<Control>Down"));
     }
 
     #[gtk::test]

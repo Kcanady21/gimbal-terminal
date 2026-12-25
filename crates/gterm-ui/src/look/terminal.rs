@@ -8,7 +8,7 @@
 //! place of the name nearest to it. Each is then moved until it can be read on
 //! the background.
 
-use super::scheme::{AA_CONTRAST, Rgb, Theme};
+use super::scheme::{AA_CONTRAST, Rgb, Theme, readable_fill};
 
 /// The hues the colour names mean, in degrees.
 const GREEN: f64 = 135.0;
@@ -26,6 +26,8 @@ pub struct Inks {
     pub background: Rgb,
     pub accent: Rgb,
     pub error: Rgb,
+    /// Behind selected text, as in the command box.
+    pub selection: Rgb,
     /// The 16 colours programs know by number.
     pub ansi: [Rgb; 16],
 }
@@ -83,6 +85,7 @@ pub fn inks(theme: &Theme, background: Rgb, foreground: Rgb) -> Inks {
         background,
         accent: readable(theme.accent),
         error: readable(theme.error_bg),
+        selection: readable_fill(background, theme.accent_bg, 0.45, foreground),
         ansi,
     }
 }
@@ -179,6 +182,10 @@ mod tests {
                 assert!(dim >= DIM_CONTRAST - 0.01, "{dim:.2}");
                 assert!(inks.accent.contrast_ratio(background) >= AA_CONTRAST - 0.01);
                 assert!(inks.error.contrast_ratio(background) >= AA_CONTRAST - 0.01);
+                // Selected text can be read, and seen to be selected.
+                assert!(inks.selection.contrast_ratio(foreground) >= AA_CONTRAST);
+                let seen = inks.selection.contrast_ratio(background);
+                assert!(seen >= 1.2, "{seen:.2}");
             }
         }
     }

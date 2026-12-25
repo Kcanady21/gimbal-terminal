@@ -29,7 +29,7 @@ fn application() -> adw::Application {
 pub fn hidden_window() -> Rc<TerminalWindow> {
     let application = application();
     let state = State::new(&application);
-    let ui = TerminalWindow::new(&state, &application, &std::env::temp_dir());
+    let ui = TerminalWindow::new(&state, &application, Start::shell(&std::env::temp_dir()));
     state.register_window(&ui);
     ui
 }
@@ -76,7 +76,7 @@ impl Rig {
         std::fs::create_dir_all(folder.join("src")).expect("a scratch folder");
         let application = application();
         let state = State::new(&application);
-        let ui = state.new_window(&folder);
+        let ui = state.new_window(Start::shell(&folder));
         let rig = Self { ui, folder };
         rig.ready();
         rig
@@ -397,8 +397,8 @@ fn quitting_asks_once_for_every_window() {
     let rig = Rig::new();
     rig.start("sleep 1000");
     let state = rig.ui.state.clone();
-    let idle = state.new_window(&rig.folder);
-    let other = state.new_window(&rig.folder);
+    let idle = state.new_window(Start::shell(&rig.folder));
+    let other = state.new_window(Start::shell(&rig.folder));
     let terminal = other.focused_terminal();
     wait("a prompt", || terminal.is_ready());
     terminal.run("sleep 2000");
@@ -593,4 +593,38 @@ fn a_terminal_that_goes_leaves_the_focus_where_it_was() {
     model.check_invariants().unwrap();
     remove_tile(&mut model, id(5)).unwrap();
     assert!(remove_tile(&mut model, id(3)).is_err(), "the last one");
+}
+
+/// `gimbal-terminal -e`: the window is the program's, and goes with it.
+#[gtk::test]
+fn a_window_for_a_program_goes_when_that_ends_well() {
+    let rig = Rig::new();
+    let state = rig.ui.state();
+    let start = |script: &str| {
+        let exit = Rc::new(Cell::new(None));
+        let program = crate::terminal::Program {
+            arguments: ["sh", "-c", script].map(Into::into).to_vec(),
+            exit: exit.clone(),
+        };
+        let start = Start {
+            folder: rig.folder.clone(),
+            program: Some(program),
+        };
+        (state.new_window(start), exit)
+    };
+    let (well, exit) = start("exit 0");
+    wait("the window to go", || well.is_gone());
+    assert_eq!(exit.get(), Some(0));
+
+    let (badly, exit) = start("exit 3");
+    wait("the end", || exit.get() == Some(3));
+    pass(std::time::Duration::from_millis(50));
+    assert!(!badly.is_gone() && badly.running().is_empty());
+    assert_eq!(badly.focused_terminal().title(), "sh");
+    // Another terminal in it is a shell, and the window stays for that.
+    badly.new_tab();
+    wait("a shell", || badly.focused_terminal().is_ready());
+    badly.close_now(&[badly.tab_ids()[0]]);
+    assert!(!badly.is_gone());
+    badly.close_at_once();
 }

@@ -178,6 +178,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "terminal.previous-command",
+        summary: "Bring back the command before this one, in the command box.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "terminal.next-command",
+        summary: "Go on to the command after this one, in the command box.",
+        args: &[],
+    },
+    CommandSpec {
         name: "group.split",
         summary: "Make one split group from the selected pills.",
         args: &[],
@@ -424,6 +434,12 @@ pub fn bindable_commands() -> Vec<&'static str> {
         })
         .map(|command| command.name)
         .collect()
+}
+
+/// The commands that are only about the command box. A running program gets
+/// their keys, as it gets every key that is no shortcut.
+pub fn is_for_the_box(name: &str) -> bool {
+    matches!(name, "terminal.previous-command" | "terminal.next-command")
 }
 
 pub fn is_bindable(name: &str) -> bool {

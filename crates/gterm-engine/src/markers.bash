@@ -7,6 +7,13 @@
 # /etc/bashrc has already run by itself. This is where ~/.bashrc would have.
 [ -f ~/.bashrc ] && . ~/.bashrc
 
+# Gimbal Terminal doesn't keep a command that starts with a space. Bash's own
+# history leaves it out as well then.
+case :${HISTCONTROL-}: in
+  *:ignorespace:* | *:ignoreboth:*) ;;
+  *) HISTCONTROL=${HISTCONTROL:+$HISTCONTROL:}ignorespace ;;
+esac
+
 # First of the prompt hooks: it sees the command's own exit code, and gives it
 # back so your own hooks see it too. It reports at every prompt, even when bash
 # ran nothing (a syntax error, a comment, the first prompt).

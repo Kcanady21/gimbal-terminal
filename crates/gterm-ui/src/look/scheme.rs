@@ -770,7 +770,7 @@ pub(crate) const AA_CONTRAST: f64 = 4.6;
 /// A blend of `tint` into `background` at `amount`, reduced if necessary so
 /// `fg` keeps at least 4.5:1 against it. The reading schemes use this for the
 /// current-line, selection and search fills.
-fn readable_fill(background: Rgb, tint: Rgb, amount: f64, fg: Rgb) -> Rgb {
+pub(super) fn readable_fill(background: Rgb, tint: Rgb, amount: f64, fg: Rgb) -> Rgb {
     let mut amount = amount.clamp(0.0, 1.0);
     while amount > 0.0 {
         // `mix` takes the *first* colour at `amount`; call it the other way

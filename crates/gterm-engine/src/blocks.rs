@@ -246,6 +246,13 @@ impl<S: Screen> Blocks<S> {
         Some(Event::Started(id))
     }
 
+    /// There is no shell, only this program. It has started already.
+    pub fn only_program(&mut self, command: String, now: Instant) {
+        self.phase = Phase::Running;
+        let screen = (self.make)();
+        self.push(Kind::Command, command, screen, now);
+    }
+
     pub fn marker(&mut self, marker: Marker, now: Instant) -> Vec<Event> {
         match marker {
             Marker::Start => self.start(now),

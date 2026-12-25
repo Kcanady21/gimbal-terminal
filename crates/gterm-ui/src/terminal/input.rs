@@ -69,7 +69,7 @@ impl Stroke {
     }
 }
 
-fn mods(state: gdk::ModifierType) -> Mods {
+pub fn mods(state: gdk::ModifierType) -> Mods {
     use gdk::ModifierType as M;
     Mods::default()
         .with(Mods::SHIFT, state.contains(M::SHIFT_MASK))

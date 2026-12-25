@@ -7,7 +7,8 @@
 //! them for each release.
 //!
 //! Each item names its header and line at 1.0.2. Nothing here is public:
-//! [`crate::vt`] and [`crate::keys`] are the safe way in.
+//! [`crate::vt`], [`crate::select`], [`crate::keys`] and [`crate::mouse`] are the
+//! safe way in.
 
 use std::ffi::{c_char, c_void};
 
@@ -126,6 +127,64 @@ pub struct GridRef {
     pub y: u16,
 }
 
+/// `GhosttySelection`, selection.h:130: 40 bytes, a frozen layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Selection {
+    pub start: GridRef,
+    pub end: GridRef,
+    pub rectangle: bool,
+}
+
+/// `GhosttyTerminalSelectWordOptions`, selection.h:179. `size` must be set.
+#[repr(C)]
+pub struct SelectWord {
+    pub size: usize,
+    pub at: GridRef,
+    pub boundaries: *const u32,
+    pub boundaries_len: usize,
+}
+
+/// `GhosttyTerminalSelectLineOptions`, selection.h:237. `size` must be set.
+#[repr(C)]
+pub struct SelectLine {
+    pub size: usize,
+    pub at: GridRef,
+    pub whitespace: *const u32,
+    pub whitespace_len: usize,
+    pub prompt_boundary: bool,
+}
+
+/// `GhosttyRenderStateRowSelection`, render.h:527. `size` must be set. Both
+/// columns are in it.
+#[repr(C)]
+#[derive(Default)]
+pub struct RowSelection {
+    pub size: usize,
+    pub start: u16,
+    pub end: u16,
+}
+
+/// `GhosttyMouseEncoderSize`, mouse/encoder.h:103. `size` must be set.
+#[repr(C)]
+#[derive(Default)]
+pub struct MouseSize {
+    pub size: usize,
+    pub width: u32,
+    pub height: u32,
+    pub cell_width: u32,
+    pub cell_height: u32,
+    pub padding: [u32; 4],
+}
+
+/// `GhosttyMousePosition`, mouse/event.h:71
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MousePosition {
+    pub x: f32,
+    pub y: f32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union ScrollValue {
@@ -209,10 +268,11 @@ pub struct CellsView {
 }
 
 // The library checks a sized struct's `size`; these catch a slip here first.
-// The four without a size have a layout their header calls frozen.
+// The ones without a size have a layout their header calls frozen.
 const _: () = assert!(size_of::<Style>() == 16);
 const _: () = assert!(size_of::<Point>() == 24);
 const _: () = assert!(size_of::<GridRef>() == 16);
+const _: () = assert!(size_of::<Selection>() == 40);
 const _: () = assert!(size_of::<Unknown>() == 136);
 
 unsafe extern "C" {
@@ -258,6 +318,32 @@ unsafe extern "C" {
     pub fn ghostty_terminal_get(terminal: Handle, data: i32, out: *mut c_void) -> i32;
     /// terminal.h:3608
     pub fn ghostty_terminal_grid_ref(terminal: Handle, point: Point, out: *mut GridRef) -> i32;
+    /// terminal.h:3639
+    pub fn ghostty_terminal_grid_ref_track(terminal: Handle, point: Point, out: *mut Handle)
+    -> i32;
+    /// terminal.h:3672
+    pub fn ghostty_terminal_point_from_grid_ref(
+        terminal: Handle,
+        at: *const GridRef,
+        tag: i32,
+        out: *mut Coordinate,
+    ) -> i32;
+    /// grid_ref_tracked.h:37
+    pub fn ghostty_tracked_grid_ref_free(tracked: Handle);
+    /// grid_ref_tracked.h:79
+    pub fn ghostty_tracked_grid_ref_point(tracked: Handle, tag: i32, out: *mut Coordinate) -> i32;
+    /// selection.h:792
+    pub fn ghostty_terminal_select_word(
+        terminal: Handle,
+        options: *const SelectWord,
+        out: *mut Selection,
+    ) -> i32;
+    /// selection.h:849
+    pub fn ghostty_terminal_select_line(
+        terminal: Handle,
+        options: *const SelectLine,
+        out: *mut Selection,
+    ) -> i32;
     /// grid_ref.h:122
     pub fn ghostty_grid_ref_cell(at: *const GridRef, out: *mut u64) -> i32;
 
@@ -333,6 +419,37 @@ unsafe extern "C" {
     /// key/event.h:525
     pub fn ghostty_key_event_set_unshifted_codepoint(event: Handle, codepoint: u32) -> i32;
 
+    /// mouse/encoder.h:187
+    pub fn ghostty_mouse_encoder_new(allocator: *const c_void, out: *mut Handle) -> i32;
+    /// mouse/encoder.h:197
+    pub fn ghostty_mouse_encoder_free(encoder: Handle);
+    /// mouse/encoder.h:225
+    pub fn ghostty_mouse_encoder_set(encoder: Handle, option: i32, value: *const c_void) -> i32;
+    /// mouse/encoder.h:248
+    pub fn ghostty_mouse_encoder_set_from_terminal(encoder: Handle, terminal: Handle) -> i32;
+    /// mouse/encoder.h:301
+    pub fn ghostty_mouse_encoder_encode(
+        encoder: Handle,
+        event: Handle,
+        out: *mut u8,
+        cap: usize,
+        written: *mut usize,
+    ) -> i32;
+    /// mouse/event.h:83
+    pub fn ghostty_mouse_event_new(allocator: *const c_void, out: *mut Handle) -> i32;
+    /// mouse/event.h:93
+    pub fn ghostty_mouse_event_free(event: Handle);
+    /// mouse/event.h:106
+    pub fn ghostty_mouse_event_set_action(event: Handle, action: i32) -> i32;
+    /// mouse/event.h:134
+    pub fn ghostty_mouse_event_set_button(event: Handle, button: i32) -> i32;
+    /// mouse/event.h:148
+    pub fn ghostty_mouse_event_clear_button(event: Handle) -> i32;
+    /// mouse/event.h:194
+    pub fn ghostty_mouse_event_set_mods(event: Handle, mods: u16) -> i32;
+    /// mouse/event.h:217
+    pub fn ghostty_mouse_event_set_position(event: Handle, position: MousePosition) -> i32;
+
     /// render.h:623
     pub fn ghostty_render_state_new(allocator: *const c_void, out: *mut Handle) -> i32;
     /// render.h:636
@@ -378,6 +495,7 @@ pub mod option {
     pub const COLOR_CURSOR: i32 = 14;
     pub const COLOR_PALETTE: i32 = 15;
     pub const KITTY_IMAGE_STORAGE_LIMIT: i32 = 16;
+    pub const SELECTION: i32 = 22;
     pub const SCROLLBACK_MAX_BYTES: i32 = 28;
     pub const SCROLLBACK_MAX_LINES: i32 = 29;
     pub const MODE_DEFAULT: i32 = 34;
@@ -392,6 +510,7 @@ pub mod data {
     pub const ACTIVE_SCREEN: i32 = 6;
     pub const MOUSE_TRACKING: i32 = 11;
     pub const TOTAL_ROWS: i32 = 14;
+    pub const SELECTION: i32 = 31;
     pub const VIEWPORT_ACTIVE: i32 = 32;
     pub const MODE: i32 = 37;
     pub const VT_GROUND: i32 = 38;
@@ -408,7 +527,15 @@ pub mod boundary {
 pub mod format {
     pub const EMIT: i32 = 1;
     pub const UNWRAP: i32 = 2;
+    pub const SELECTION: i32 = 4;
     pub const EXTRAS: i32 = 5;
+}
+
+/// `GhosttyMouseEncoderOption`, mouse/encoder.h:175
+pub mod mouse {
+    pub const SIZE: i32 = 3;
+    pub const ANY_BUTTON_PRESSED: i32 = 4;
+    pub const TRACK_LAST_CELL: i32 = 5;
 }
 
 /// `GhosttyCellData`, screen.h:159
@@ -431,6 +558,7 @@ pub mod render {
     pub const OPT_OVERSCAN: i32 = 2;
     pub const ROW_DIRTY: i32 = 1;
     pub const ROW_CELLS: i32 = 3;
+    pub const ROW_SELECTION: i32 = 4;
     pub const ROW_CELLS_RAW: i32 = 5;
     pub const ROW_VIEWPORT_Y: i32 = 6;
     pub const ROW_ID: i32 = 7;
