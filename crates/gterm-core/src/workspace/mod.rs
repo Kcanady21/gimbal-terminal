@@ -580,6 +580,7 @@ impl Window {
             group.layout.widths =
                 widths_after_change(group.layout.widths.len(), &group.layout.widths, &new);
             group.layout.columns = new;
+            reorder_tabs(group); // another one can have moved over
             normalize(&mut self.groups, source);
         }
 
@@ -627,6 +628,7 @@ impl Window {
         group.layout.widths =
             widths_after_change(group.layout.widths.len(), &group.layout.widths, &new);
         group.layout.columns = new;
+        reorder_tabs(group); // another one can have moved over
         normalize(&mut self.groups, group_id);
 
         let next = old_order
@@ -950,6 +952,11 @@ impl Window {
             if column_ids != tab_ids {
                 return Err(format!(
                     "group {pill}'s columns do not hold exactly its tabs"
+                ));
+            }
+            if group.layout.columns.concat() != group.tabs {
+                return Err(format!(
+                    "group {pill}'s tabs are not in the order of its columns"
                 ));
             }
             if group.layout.columns.len() != group.layout.heights.len()

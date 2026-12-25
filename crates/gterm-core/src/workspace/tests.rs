@@ -408,10 +408,12 @@ fn adding_a_tile_to_a_split_group_keeps_the_invariants() {
 }
 
 /// What matters of a window: everything but the numbers of its groups, and which pills
-/// are selected.
-fn looks(window: &Window) -> (Vec<SavedGroup<TabId>>, usize, TabId) {
+/// are selected. The panes are where they are in the columns.
+fn looks(window: &Window) -> (Vec<SavedGroup<TabId>>, Vec<Columns>, usize, TabId) {
     let (groups, focused) = window.saved();
-    (groups, focused, window.focused_tab)
+    let columns = window.pills.iter();
+    let columns = columns.map(|pill| window.groups[pill].layout.columns.clone());
+    (groups, columns.collect(), focused, window.focused_tab)
 }
 
 #[test]
@@ -423,9 +425,14 @@ fn a_window_is_the_same_after_it_was_saved_whatever_was_done_to_it() {
         (dice >> 16) as usize % sides
     };
     let mut layouts = BTreeSet::new();
-    for _ in 0..60 {
-        let mut window = window(6);
-        for step in 0..12 {
+    for round in 0..200 {
+        let mut window = window(8);
+        if round % 2 == 0 {
+            // Only a large group has panes to even out.
+            select(&mut window, &[0, 1, 2, 3, 4, 5, 6]);
+            window.group_split().unwrap();
+        }
+        for step in 0..16 {
             let pill = roll(window.pills.len());
             let order = window.order();
             let tab_of_it = order[roll(order.len())];
@@ -435,7 +442,7 @@ fn a_window_is_the_same_after_it_was_saved_whatever_was_done_to_it() {
                 FocusDir::Up,
                 FocusDir::Down,
             ];
-            let _ = match roll(9) {
+            let _ = match roll(10) {
                 0 => window.group_add_tab(pill),
                 1 => window.add_column(Some(tab(100 + step))),
                 2 => window.move_tile(direction[roll(4)]),
@@ -444,6 +451,7 @@ fn a_window_is_the_same_after_it_was_saved_whatever_was_done_to_it() {
                 5 => window.group_rename("Tests"),
                 6 => window.pill_click(pill),
                 7 => window.show_in_new_tile(tab(200 + step)),
+                8 => window.tab_close(tab_of_it).map(|_| ()),
                 _ => {
                     let id = window.focused_group().unwrap().id;
                     let group = window.groups.get_mut(&id).unwrap();
@@ -462,7 +470,28 @@ fn a_window_is_the_same_after_it_was_saved_whatever_was_done_to_it() {
         again.check_invariants().unwrap();
         assert_eq!(looks(&again), looks(&window));
     }
-    assert!(layouts.len() > 50, "they were hardly different");
+    assert!(layouts.len() > 150, "they were hardly different");
+}
+
+/// Closing panes can move another one over, to even out the columns.
+#[test]
+fn a_pane_that_moved_over_is_in_the_right_place_in_the_order() {
+    let mut window = window(6);
+    select(&mut window, &[0, 1, 2, 3, 4, 5]);
+    window.group_split().unwrap();
+    window.tab_close(tab(1)).unwrap();
+    window.tab_close(tab(3)).unwrap();
+    assert_eq!(columns(&window), [[tab(0), tab(2)], [tab(5), tab(4)]]);
+    assert_eq!(window.order(), [0, 2, 5, 4].map(tab));
+    // The same when one goes to another group.
+    let mut window = super::tests::window(6);
+    select(&mut window, &[0, 1, 2, 3, 4]);
+    window.group_split().unwrap();
+    window.tab_close(tab(1)).unwrap();
+    window.focus_tab(tab(3)).unwrap();
+    window.group_add_tab(1).unwrap();
+    window.check_invariants().unwrap();
+    assert_eq!(window.order(), [0, 2, 4, 5, 3].map(tab));
 }
 
 #[test]

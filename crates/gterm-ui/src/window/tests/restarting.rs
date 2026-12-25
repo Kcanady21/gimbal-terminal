@@ -135,6 +135,49 @@ fn everything_comes_back_after_a_crash() {
     other.gtk_window().destroy();
 }
 
+/// The folders of the panes that show, column by column.
+fn panes(window: &TerminalWindow) -> Vec<Vec<PathBuf>> {
+    let columns = window.columns().into_iter();
+    let folder = |id| window.terminal(id).expect("a pane").current_folder();
+    columns
+        .map(|column| column.into_iter().map(folder).collect())
+        .collect()
+}
+
+#[gtk::test]
+fn the_panes_that_are_left_come_back_where_they_were() {
+    let application = application();
+    let state = State::new(&application);
+    let tab = |name: &str| OpenTab {
+        folder: Path::new("/nowhere").join(name),
+        ..OpenTab::default()
+    };
+    let group = workspace::SavedGroup {
+        name: None,
+        number: 1,
+        tabs: ["a", "b", "c", "d", "e", "f"].map(tab).to_vec(),
+        columns: vec![3, 3],
+        heights: Vec::new(),
+        widths: Vec::new(),
+        focused: 0,
+    };
+    let saved = OpenWindow {
+        groups: vec![group],
+        focused: 0,
+    };
+    let again = |saved| TerminalWindow::again(&state, &application, saved).expect("a window");
+    // It isn't shown, so nothing starts in it.
+    let window = again(saved);
+    let ids = window.columns()[1].clone();
+    window.close_now(&ids[..2]);
+    let names = |all: &[&[&str]]| -> Vec<Vec<PathBuf>> {
+        let column = |names: &&[&str]| names.iter().map(|name| tab(name).folder).collect();
+        all.iter().map(column).collect()
+    };
+    assert_eq!(panes(&window), names(&[&["a", "b"], &["f", "c"]]));
+    assert_eq!(panes(&again(window.to_keep())), panes(&window));
+}
+
 #[gtk::test]
 fn quitting_keeps_what_is_open_and_closing_does_not() {
     let rig = Rig::keeping();
