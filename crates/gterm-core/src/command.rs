@@ -188,6 +188,89 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "terminal.when-one-fails",
+        summary: "Choose what happens to a list of commands when one of them fails.",
+        args: &[ArgSpec {
+            name: "value",
+            kind: ArgKind::Choice(crate::config::WHEN_ONE_FAILS),
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "terminal.when-one-fails-next",
+        summary: "Stop a list of commands when one fails, or go on with it.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "terminal.newest-block",
+        summary: "Choose whether the newest command is at the bottom or at the top.",
+        args: &[ArgSpec {
+            name: "value",
+            kind: ArgKind::Choice(crate::config::NEWEST_BLOCK),
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "terminal.newest-block-next",
+        summary: "Put the newest command at the other end of the list.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "terminal.page-up",
+        summary: "Scroll the output up by a page.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "terminal.page-down",
+        summary: "Scroll the output down by a page.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "block.previous",
+        summary: "Go to the command above, and mark it.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "block.next",
+        summary: "Go to the command below, and mark it.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "block.copy",
+        summary: "Copy a command and its output.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "block.copy-command",
+        summary: "Copy a command.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "block.copy-output",
+        summary: "Copy a command's output.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "block.run-again",
+        summary: "Run a command again.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "block.fold",
+        summary: "Fold or unfold a command's output.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "block.fold-all",
+        summary: "Fold the output of every command.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "block.unfold-all",
+        summary: "Unfold the output of every command.",
+        args: &[],
+    },
+    CommandSpec {
         name: "group.split",
         summary: "Make one split group from the selected pills.",
         args: &[],
@@ -440,6 +523,12 @@ pub fn bindable_commands() -> Vec<&'static str> {
 /// their keys, as it gets every key that is no shortcut.
 pub fn is_for_the_box(name: &str) -> bool {
     matches!(name, "terminal.previous-command" | "terminal.next-command")
+}
+
+/// The commands that are about the list of blocks. A full-screen program hides
+/// that, and gets their keys.
+pub fn is_for_the_blocks(name: &str) -> bool {
+    name.starts_with("block.") || matches!(name, "terminal.page-up" | "terminal.page-down")
 }
 
 pub fn is_bindable(name: &str) -> bool {

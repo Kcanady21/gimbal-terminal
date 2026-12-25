@@ -69,6 +69,11 @@ impl Stroke {
     }
 }
 
+/// Ctrl+C, also with a layout that has no C there.
+pub fn is_ctrl_c(event: &gdk::KeyEvent) -> bool {
+    event.matches(gdk::Key::c, gdk::ModifierType::CONTROL_MASK) != gdk::KeyMatch::None
+}
+
 pub fn mods(state: gdk::ModifierType) -> Mods {
     use gdk::ModifierType as M;
     Mods::default()

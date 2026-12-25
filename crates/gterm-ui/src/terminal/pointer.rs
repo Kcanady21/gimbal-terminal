@@ -47,6 +47,8 @@ impl Steps {
 pub struct Pointer {
     mouse: RefCell<Mouse>,
     holding: Cell<Holding>,
+    /// How often the button went down in a row.
+    clicks: Cell<i32>,
     /// Where it was last.
     at: Cell<(f64, f64)>,
     steps: Steps,
@@ -171,6 +173,7 @@ impl TerminalTile {
         match button {
             Button::Left => {
                 self.pointer.holding.set(Holding::Selecting);
+                self.pointer.clicks.set(clicks);
                 // Shift only means "longer" where it isn't needed to select.
                 let extend =
                     state.contains(gdk::ModifierType::SHIFT_MASK) && self.on_program(at).is_none();
@@ -222,6 +225,8 @@ impl TerminalTile {
                 self.output.end_selecting();
                 if let Some(text) = self.output.selected_text() {
                     self.output.primary_clipboard().set_text(&text);
+                } else if self.pointer.clicks.get() == 1 {
+                    self.clicked(at.1);
                 }
             }
             Holding::Program(button) => {
@@ -232,10 +237,37 @@ impl TerminalTile {
         }
     }
 
-    /// There is one selection in a terminal, so it's clear what gets copied.
-    fn only_the_output_is_selected(&self) {
+    /// A click that selected nothing. On a heading it marks the block, or opens
+    /// it if it's folded, and anywhere else it takes the mark away.
+    fn clicked(&self, y: f64) {
+        let header = self.output.sizes().header;
+        let on_heading = self
+            .output
+            .under(y)
+            .filter(|under| under.is_command && y < under.top + header);
+        match on_heading {
+            Some(under) if under.folded => {
+                self.act_on(under.id, || self.notify(Notice::Command("block.fold")));
+            }
+            Some(under) if self.output.marked() != Some(under.id) => {
+                self.output.mark(Some(under.id));
+                self.only_the_output_is_selected();
+            }
+            _ => self.output.mark(None),
+        }
+    }
+
+    /// It selects something, or a program has it.
+    pub(super) fn pointer_is_busy(&self) -> bool {
+        self.pointer.holding.get() != Holding::Nothing || self.pointer.is_arrow.get()
+    }
+
+    /// There is one selection in a terminal, or one marked block, so it's clear
+    /// what gets copied.
+    pub(super) fn only_the_output_is_selected(&self) {
         let buffer = self.view.buffer();
-        if self.output.has_selection() && buffer.has_selection() {
+        let has_one = self.output.has_selection() || self.output.marked().is_some();
+        if has_one && buffer.has_selection() {
             buffer.place_cursor(&buffer.iter_at_mark(&buffer.get_insert()));
         }
     }

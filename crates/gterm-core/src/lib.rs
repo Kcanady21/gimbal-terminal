@@ -15,4 +15,5 @@ pub mod command;
 pub mod config;
 pub mod desktop_keys;
 pub mod history;
+pub mod lists;
 pub mod workspace;

@@ -53,6 +53,16 @@ pub const READING_PAPER: &str = "paper";
 pub const READING_COLORS: &[&str] = &[READING_THEME, READING_GRAY, READING_PAPER];
 pub const DEFAULT_READING_COLORS: &str = READING_THEME;
 
+/// What a command that fails does to the ones after it in the same list.
+pub const FAILS_STOP: &str = "stop";
+pub const FAILS_GO_ON: &str = "go-on";
+pub const WHEN_ONE_FAILS: &[&str] = &[FAILS_STOP, FAILS_GO_ON];
+
+/// Where the newest block is in the list.
+pub const NEWEST_BOTTOM: &str = "bottom";
+pub const NEWEST_TOP: &str = "top";
+pub const NEWEST_BLOCK: &[&str] = &[NEWEST_BOTTOM, NEWEST_TOP];
+
 /// Every action's shortcut until the keybinding editor writes an entry into
 /// `[shortcuts]`.
 ///
@@ -74,6 +84,12 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("terminal.paste", &["<Control><Shift>v", "<Shift>Insert"]),
     ("terminal.previous-command", &["<Control>Up"]),
     ("terminal.next-command", &["<Control>Down"]),
+    ("terminal.page-up", &["<Shift>Page_Up"]),
+    ("terminal.page-down", &["<Shift>Page_Down"]),
+    ("block.previous", &["<Control><Shift>Page_Up"]),
+    ("block.next", &["<Control><Shift>Page_Down"]),
+    ("block.run-again", &["<Control><Shift>r"]),
+    ("block.fold", &["<Control><Shift>e"]),
     (
         "view.text-zoom-in",
         &["<Control>equal", "<Control>plus", "<Control>KP_Add"],
@@ -142,6 +158,10 @@ pub struct Config {
     pub split_gap: u32,
     /// `gimbal` (today's own bar) or `desktop` (the compositor draws it).
     pub title_bar: TitleBarMode,
+    /// `stop` or `go-on`, for a list of commands of which one fails.
+    pub when_one_fails: String,
+    /// `bottom` or `top`.
+    pub newest_block: String,
 }
 
 impl Default for Config {
@@ -157,11 +177,21 @@ impl Default for Config {
             shortcuts: BTreeMap::new(),
             split_gap: DEFAULT_SPLIT_GAP,
             title_bar: TitleBarMode::Gimbal,
+            when_one_fails: FAILS_STOP.to_string(),
+            newest_block: NEWEST_BOTTOM.to_string(),
         }
     }
 }
 
 impl Config {
+    pub fn stops_if_one_fails(&self) -> bool {
+        self.when_one_fails == FAILS_STOP
+    }
+
+    pub fn newest_on_top(&self) -> bool {
+        self.newest_block == NEWEST_TOP
+    }
+
     /// Every accelerator for `command`: the config's list, else the defaults.
     /// An empty list in the config means "no shortcut"; that is how the
     /// keybinding editor records a removed key without its default returning.
@@ -297,6 +327,14 @@ pub fn parse(text: &str) -> Loaded {
                     DEFAULT_READING_COLORS,
                     &mut loaded.warnings,
                 );
+            }
+            "newest_block" => {
+                loaded.config.newest_block =
+                    one_of(key, item, NEWEST_BLOCK, NEWEST_BOTTOM, &mut loaded.warnings);
+            }
+            "when_one_fails" => {
+                loaded.config.when_one_fails =
+                    one_of(key, item, WHEN_ONE_FAILS, FAILS_STOP, &mut loaded.warnings);
             }
             "shortcuts" => shortcuts(item, &mut loaded.config.shortcuts, &mut loaded.warnings),
             "split_gap" => {

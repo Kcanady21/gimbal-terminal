@@ -16,7 +16,9 @@ use crate::shortcuts;
 use crate::title_bar::compositor_draws_title_bars;
 use crate::window::TerminalWindow;
 use gterm_core::command::{Caller, Invocation};
-use gterm_core::config::{READING_GRAY, READING_PAPER, READING_THEME};
+use gterm_core::config::{
+    FAILS_GO_ON, FAILS_STOP, NEWEST_BOTTOM, NEWEST_TOP, READING_GRAY, READING_PAPER, READING_THEME,
+};
 
 /// The dialog's design width and height at scale 1.00. Both are clamped to the
 /// window, so the dialog always fits and its own pages scroll.
@@ -61,6 +63,9 @@ pub fn show(ui: &Rc<TerminalWindow>) -> adw::Dialog {
     appearance.box_.append(&opacity_row(ui));
     appearance.box_.append(&section_label("Reading"));
     appearance.box_.append(&reading_row(ui));
+    appearance.box_.append(&section_label("Commands"));
+    appearance.box_.append(&newest_row(ui));
+    appearance.box_.append(&fails_row(ui));
     appearance.box_.append(&section_label("Fonts"));
     appearance.box_.append(&font_row(ui, false));
     appearance.box_.append(&font_row(ui, true));
@@ -239,6 +244,30 @@ fn reading_row(ui: &Rc<TerminalWindow>) -> gtk::Box {
         |value| Invocation::new("view.reading-colors").arg("value", value),
     );
     row("Reading Colours", &segmented)
+}
+
+/// Where the newest command is in the list.
+fn newest_row(ui: &Rc<TerminalWindow>) -> gtk::Box {
+    let current = ui.state().config().newest_block.clone();
+    let segmented = segments(
+        ui,
+        &[(NEWEST_BOTTOM, "At the Bottom"), (NEWEST_TOP, "At the Top")],
+        &current,
+        |value| Invocation::new("terminal.newest-block").arg("value", value),
+    );
+    row("Newest Command", &segmented)
+}
+
+/// What a command that fails does to the ones after it.
+fn fails_row(ui: &Rc<TerminalWindow>) -> gtk::Box {
+    let current = ui.state().config().when_one_fails.clone();
+    let segmented = segments(
+        ui,
+        &[(FAILS_STOP, "Stop"), (FAILS_GO_ON, "Go On")],
+        &current,
+        |value| Invocation::new("terminal.when-one-fails").arg("value", value),
+    );
+    row("When One of Several Fails", &segmented)
 }
 
 /// One font override as a font button plus **Desktop default**.

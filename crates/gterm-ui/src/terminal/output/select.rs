@@ -21,7 +21,9 @@ const FASTER: f64 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Edge {
-    block: usize,
+    /// The block's place in the list, from the top. A selection goes by what is
+    /// on the screen, whatever the order of the blocks is.
+    place: usize,
     row: i64,
     column: u16,
 }
@@ -95,13 +97,9 @@ impl Selection {
     }
 }
 
-/// The two edges of what is under the pointer.
-fn edges(spot: Spot, unit: Unit, screen: &Terminal) -> (Edge, Edge) {
-    let edge = |row: i64, column: u16| Edge {
-        block: spot.block,
-        row,
-        column,
-    };
+/// The two edges of what is under the pointer. The block has this place.
+fn edges(spot: Spot, place: usize, unit: Unit, screen: &Terminal) -> (Edge, Edge) {
+    let edge = |row: i64, column: u16| Edge { place, row, column };
     let after = u16::from(spot.after);
     let Some(cell) = spot.cell else {
         return match unit {
@@ -127,15 +125,15 @@ fn edges(spot: Spot, unit: Unit, screen: &Terminal) -> (Edge, Edge) {
     }
 }
 
-/// What lies between two edges in one block: whether its heading does, and
-/// from which cell to which. The block has `rows` rows of `columns` cells.
+/// What lies between two edges in the block at one place: whether its heading
+/// does, and from which cell to which. It has `rows` rows of `columns` cells.
 fn between(
-    block: usize,
+    place: usize,
     (from, to): (Edge, Edge),
     rows: usize,
     columns: u16,
 ) -> (bool, Option<(At, At)>) {
-    let edge = |row: i64, column: u16| Edge { block, row, column };
+    let edge = |row: i64, column: u16| Edge { place, row, column };
     let heading = from < edge(HEADING, 1) && to > edge(HEADING, 0);
     let last_column = columns.saturating_sub(1);
     let first = if from <= edge(0, 0) {
@@ -155,7 +153,7 @@ fn between(
         row,
         column: last_column,
     };
-    let last = if to.block > block {
+    let last = if to.place > place {
         rows.checked_sub(1).map(end_of)
     } else if to.column > 0 && to.row >= 0 {
         Some(At {
@@ -242,9 +240,7 @@ impl Output {
             return;
         };
         if self.has_selection() {
-            let height = self.imp().stack.borrow().height;
-            let at_end = stack::is_at_end(self.value(), height, f64::from(self.height()));
-            self.imp().following.set(at_end);
+            self.imp().following.set(self.is_at_newest());
         } else if drag.followed {
             self.follow();
         }
@@ -338,8 +334,16 @@ impl Output {
         let full_screen = session.is_full_screen();
         let mut before = selection.parts.take();
         let mut parts = Vec::new();
-        for index in range.0.block..=range.1.block {
-            let rows = self.imp().stack.borrow().place(index).map(|it| it.rows);
+        for place in range.0.place..=range.1.place {
+            let (index, rows) = {
+                let stack = self.imp().stack.borrow();
+                let index = if full_screen {
+                    place
+                } else {
+                    stack.swap(place)
+                };
+                (index, stack.place(index).map(|it| it.rows))
+            };
             let Some(block) = session.blocks_mut().get_mut(index) else {
                 break;
             };
@@ -349,8 +353,8 @@ impl Output {
             } else {
                 rows.unwrap_or(0)
             };
-            let whole = range.0.block < index && index < range.1.block;
-            let (heading, cells) = between(index, range, rows, size.cols);
+            let whole = range.0.place < place && place < range.1.place;
+            let (heading, cells) = between(place, range, rows, size.cols);
             let was = before.iter().position(|part| part.block == block.id);
             let was_whole = was.is_some_and(|at| before.swap_remove(at).whole);
             if !(whole && was_whole) {
@@ -369,6 +373,9 @@ impl Output {
             if let Some(block) = block_mut(&mut session, part.block) {
                 block.screen.select(None);
             }
+        }
+        if !parts.is_empty() {
+            self.imp().marked.set(None);
         }
         *selection.parts.borrow_mut() = parts;
         drop(session);
@@ -401,8 +408,16 @@ impl Output {
         };
         let end = self.spot(session, x, y)?;
         let unit = selection.unit.get();
-        let start = edges(start, unit, &blocks.get(start.block)?.screen);
-        let end = edges(end, unit, &blocks.get(end.block)?.screen);
+        let stack = self.imp().stack.borrow();
+        let ends = |spot: Spot| {
+            let place = if session.is_full_screen() {
+                spot.block
+            } else {
+                stack.swap(spot.block)
+            };
+            Some(edges(spot, place, unit, &blocks.get(spot.block)?.screen))
+        };
+        let (start, end) = (ends(start)?, ends(end)?);
         Some((start.0.min(end.0), start.1.max(end.1)))
     }
 
@@ -448,8 +463,8 @@ fn block_mut(session: &mut Session, id: u64) -> Option<&mut Block<Terminal>> {
 mod tests {
     use super::*;
 
-    fn edge(block: usize, row: i64, column: u16) -> Edge {
-        Edge { block, row, column }
+    fn edge(place: usize, row: i64, column: u16) -> Edge {
+        Edge { place, row, column }
     }
 
     fn at(row: usize, column: u16) -> At {

@@ -29,6 +29,7 @@ use crate::look::scheme::Rgb;
 use crate::look::terminal::Inks;
 use crate::look::tokens::{GAP_S, LINE_MID, LINE_THIN, scaled};
 
+pub mod blocks;
 mod select;
 
 type OnKeyFrame = Box<dyn Fn(Instant)>;
@@ -43,6 +44,8 @@ pub struct Known {
     rows: Option<usize>,
     /// The theme its terminal was last given.
     theme: u64,
+    /// Only its heading shows.
+    folded: bool,
 }
 
 /// What is drawn of a block that is in view.
@@ -53,8 +56,9 @@ pub struct Shown {
     lines: Lines,
     /// The colours `rows` was painted in.
     colors: Option<Colors>,
-    /// How wide the command in its heading is.
+    /// How wide the command in its heading is, and the words at the right.
     heading_width: f64,
+    words: f64,
 }
 
 /// How the last frames went, for the log.
@@ -135,6 +139,13 @@ mod imp {
         pub shown: RefCell<HashMap<u64, Shown>>,
         /// The view stays at the end as output comes.
         pub following: Cell<bool>,
+        /// Commands that run after this one.
+        pub waiting: Cell<usize>,
+        /// The block the keyboard is at.
+        pub marked: Cell<Option<u64>>,
+        pub newest_on_top: Cell<bool>,
+        /// Runs after the blocks have been given their places.
+        pub on_arranged: RefCell<Option<Box<dyn Fn()>>>,
         pub selection: select::Selection,
         pub arranging: Cell<bool>,
         /// What an input method has not finished yet.
@@ -169,6 +180,10 @@ mod imp {
                 known: RefCell::default(),
                 shown: RefCell::default(),
                 following: Cell::new(true),
+                waiting: Cell::default(),
+                marked: Cell::default(),
+                newest_on_top: Cell::default(),
+                on_arranged: RefCell::default(),
                 selection: select::Selection::default(),
                 arranging: Cell::default(),
                 preedit: RefCell::default(),
@@ -323,6 +338,10 @@ impl Output {
         *self.imp().on_size.borrow_mut() = Some(Box::new(on_size));
     }
 
+    pub fn connect_arranged(&self, on_arranged: impl Fn() + 'static) {
+        *self.imp().on_arranged.borrow_mut() = Some(Box::new(on_arranged));
+    }
+
     pub fn connect_key_frame(&self, answer: impl Fn(Instant) + 'static) {
         *self.imp().on_key_frame.borrow_mut() = Some(Box::new(answer));
     }
@@ -453,15 +472,19 @@ impl Output {
         if self.imp().arranging.get() {
             return;
         }
-        let height = self.imp().stack.borrow().height;
-        let at_end = stack::is_at_end(self.value(), height, f64::from(self.height()));
         let dragging = self.imp().selection.is_dragging();
-        self.imp().following.set(at_end && !dragging);
+        self.imp().following.set(self.is_at_newest() && !dragging);
         self.arrange();
         self.select_to_pointer();
     }
 
-    /// Go to the end and stay there.
+    /// The view shows the newest output.
+    fn is_at_newest(&self) -> bool {
+        let page = f64::from(self.height());
+        self.imp().stack.borrow().is_at_newest(self.value(), page)
+    }
+
+    /// Go to the newest output and stay there.
     pub fn follow(&self) {
         if !self.imp().following.replace(true) {
             self.arrange();
@@ -494,6 +517,9 @@ impl Output {
         imp.arranging.set(true);
         self.arrange_blocks(&mut session.borrow_mut(), page);
         imp.arranging.set(false);
+        if let Some(on_arranged) = imp.on_arranged.borrow().as_ref() {
+            on_arranged();
+        }
         self.queue_draw();
     }
 
@@ -504,7 +530,7 @@ impl Output {
             imp.following.set(true);
             self.set_scroll(page, page, 0.0);
             let last = session.blocks().len().saturating_sub(1);
-            self.keep_in_view(session, last..last + 1);
+            self.keep_in_view(session, &[last]);
             return;
         }
         let sizes = self.sizes();
@@ -519,10 +545,14 @@ impl Output {
             let new = {
                 let mut known = imp.known.borrow_mut();
                 let last = session.blocks().last().map(|block| block.id);
-                Stack::new(
-                    session.blocks().iter().map(|block| {
+                let blocks = session
+                    .blocks()
+                    .iter()
+                    .map(|block| {
                         let known = known.entry(block.id).or_default();
-                        let rows = if Some(block.id) == last {
+                        let rows = if known.folded {
+                            0
+                        } else if Some(block.id) == last {
                             // The last one can still grow, even when no
                             // command runs: a job in the background prints
                             // there.
@@ -534,24 +564,25 @@ impl Output {
                                 .get_or_insert_with(|| block.screen.used_rows(false))
                         };
                         (block.kind != Kind::Note, rows)
-                    }),
-                    &sizes,
-                )
+                    })
+                    .collect();
+                Stack::new(blocks, imp.newest_on_top.get(), &sizes)
             };
             let height = new.height;
             let value = if imp.following.get() {
-                stack::last_value(height, page)
+                new.newest(page)
             } else {
                 anchor
                     .and_then(|anchor| new.at_anchor(anchor))
                     .unwrap_or(0.0)
-                    .min(stack::last_value(height, page))
+                    .min(new.last_value(page))
             };
             let visible = new.visible(value, page);
             *imp.stack.borrow_mut() = new;
 
             let mut settled = true;
-            for block in &mut session.blocks_mut()[visible.clone()] {
+            for index in &visible {
+                let block = &mut session.blocks_mut()[*index];
                 let mut known = imp.known.borrow_mut();
                 let known = known.entry(block.id).or_default();
                 if known.theme != theme {
@@ -566,7 +597,7 @@ impl Output {
             }
             if settled {
                 self.set_scroll(height, page, value);
-                self.keep_in_view(session, visible);
+                self.keep_in_view(session, &visible);
                 return;
             }
         }
@@ -584,13 +615,11 @@ impl Output {
     }
 
     /// Only blocks in view have a picture.
-    fn keep_in_view(&self, session: &mut Session, visible: std::ops::Range<usize>) {
+    fn keep_in_view(&self, session: &mut Session, visible: &[usize]) {
         let blocks = session.blocks_mut();
-        let ids: HashSet<u64> = blocks
-            .get(visible.clone())
-            .unwrap_or_default()
+        let ids: HashSet<u64> = visible
             .iter()
-            .map(|block| block.id)
+            .filter_map(|index| Some(blocks.get(*index)?.id))
             .collect();
         let mut shown = self.imp().shown.borrow_mut();
         shown.retain(|id, _| {
@@ -601,9 +630,11 @@ impl Output {
             }
             stays
         });
-        for block in blocks.get_mut(visible).unwrap_or_default() {
-            block.screen.show();
-            shown.entry(block.id).or_default();
+        for index in visible {
+            if let Some(block) = blocks.get_mut(*index) {
+                block.screen.show();
+                shown.entry(block.id).or_default();
+            }
         }
     }
 
@@ -720,7 +751,7 @@ impl Output {
         value: f64,
     ) {
         let inks = self.inks();
-        let color = if block.running {
+        let color = if block.running || self.marked() == Some(block.id) {
             rgba(inks.accent, 1.0)
         } else if block.failed() {
             rgba(inks.error, 1.0)
@@ -746,7 +777,12 @@ impl Output {
         now: Instant,
     ) {
         let inks = self.inks();
-        let (words, failed) = outcome(block, now);
+        let (mut words, failed) = outcome(block, now, self.imp().waiting.get());
+        if let Some(known) = self.imp().known.borrow().get(&block.id)
+            && known.folded
+        {
+            words = format!("{} · {words}", folded(known.rows.unwrap_or(0)));
+        }
         let space = f64::from(self.width()) - 2.0 * sizes.pad;
         let quiet = if failed {
             rgba(inks.error, 1.0)
@@ -766,7 +802,17 @@ impl Output {
         let line_top = top + self.on_pixel((sizes.header - f64::from(kind.cell_height)) / 2.0);
         let width = f64::from(command.pixel_size().0);
         if let Some(shown) = self.imp().shown.borrow_mut().get_mut(&block.id) {
-            shown.heading_width = width;
+            (shown.heading_width, shown.words) = (width, words_width);
+        }
+        if self.marked() == Some(block.id) {
+            let left = self.on_pixel(sizes.pad / 2.0);
+            let marked = rect(
+                left,
+                top,
+                f64::from(self.width()) - 2.0 * left,
+                sizes.header,
+            );
+            snapshot.append_color(&rgba(inks.selection, 1.0), &marked);
         }
         if self.imp().selection.has_heading(block.id) {
             let marked = rect(sizes.pad, line_top, width, f64::from(kind.cell_height));
@@ -807,6 +853,7 @@ impl Output {
             *shown = Shown {
                 colors: Some(colors),
                 heading_width: shown.heading_width,
+                words: shown.words,
                 ..Shown::default()
             };
         }
@@ -971,6 +1018,13 @@ impl Output {
         self.queue_draw();
     }
 
+    /// How many commands are still to come.
+    pub fn set_waiting(&self, waiting: usize) {
+        if self.imp().waiting.replace(waiting) != waiting {
+            self.queue_draw();
+        }
+    }
+
     /// The program has printed something.
     pub fn note_output(&self) {
         let key = &self.imp().meter.key;
@@ -1130,7 +1184,8 @@ fn one_line(command: &str) -> String {
 }
 
 /// What a header says about how its command went, and whether that is bad.
-fn outcome(block: &Block<Terminal>, now: Instant) -> (String, bool) {
+/// `waiting` commands come after the one that runs.
+fn outcome(block: &Block<Terminal>, now: Instant, waiting: usize) -> (String, bool) {
     if block.kind == Kind::Refused {
         return ("not run".to_string(), true);
     }
@@ -1138,16 +1193,26 @@ fn outcome(block: &Block<Terminal>, now: Instant) -> (String, bool) {
     if block.running {
         // A fraction that changes with every frame says nothing.
         let seconds = block.elapsed(now).as_secs();
-        return if seconds == 0 {
-            ("running".to_string(), false)
-        } else {
-            let time = duration(Duration::from_secs(seconds));
-            (format!("running · {time}"), false)
-        };
+        let mut words = "running".to_string();
+        if seconds > 0 {
+            words += &format!(" · {}", duration(Duration::from_secs(seconds)));
+        }
+        if waiting > 0 {
+            words += &format!(" · {waiting} to come");
+        }
+        return (words, false);
     }
     match block.exit {
         Some(0) | None => (time, false),
         Some(code) => (format!("exit {code} · {time}"), true),
+    }
+}
+
+/// What a folded block says about what it hides.
+fn folded(rows: usize) -> String {
+    match rows {
+        1 => "1 line folded".to_string(),
+        rows => format!("{rows} lines folded"),
     }
 }
 

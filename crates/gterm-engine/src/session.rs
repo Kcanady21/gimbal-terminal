@@ -187,6 +187,12 @@ impl Session {
         self.blocks.stop_waiting_for_prompt(Instant::now())
     }
 
+    /// Something was typed into the last program that bash may still have on its
+    /// line. If so, [`Event::TypedAhead`] follows a moment after the prompt.
+    pub fn has_typed_ahead(&self) -> bool {
+        self.blocks.has_typed_ahead()
+    }
+
     /// Whether [`Self::run`] would start its command now.
     pub fn is_waiting(&self) -> bool {
         self.blocks.is_waiting(Instant::now())

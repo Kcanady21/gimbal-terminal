@@ -15,14 +15,14 @@ use gtk::{gdk, gio};
 
 use crate::look::Look;
 use crate::shortcuts::same_accelerator;
-use crate::terminal::Start;
+use crate::terminal::{Shared, Start, What};
 use crate::window::TerminalWindow;
 use gterm_core::command::{self, ArgValue, Caller, Invocation};
 use gterm_core::config::{
     self, Config, DEFAULT_OPACITY, DEFAULT_SCALE, DEFAULT_SPLIT_GAP, DEFAULT_TEXT_ZOOM,
     DEFAULT_UI_TEXT_SIZE, MAX_OPACITY, MAX_SCALE, MAX_SPLIT_GAP, MAX_TEXT_ZOOM, MAX_UI_TEXT_SIZE,
-    MIN_OPACITY, MIN_SCALE, MIN_TEXT_ZOOM, MIN_UI_TEXT_SIZE, READING_COLORS, SPLIT_GAP_STEP,
-    TitleBarMode,
+    MIN_OPACITY, MIN_SCALE, MIN_TEXT_ZOOM, MIN_UI_TEXT_SIZE, NEWEST_BLOCK, READING_COLORS,
+    SPLIT_GAP_STEP, TitleBarMode, WHEN_ONE_FAILS,
 };
 use gterm_core::desktop_keys::{self, KeyBind};
 use gterm_core::history::{self, History};
@@ -33,13 +33,23 @@ const SIZE_STEP: f64 = 0.05;
 const ZOOM_STEP: f64 = 0.10;
 const OPACITY_STEP: f64 = 0.05;
 
+/// A shortcut that stays with the app while a program runs.
+#[derive(Clone, Copy)]
+struct Accelerator {
+    key: gdk::Key,
+    mods: gdk::ModifierType,
+    /// Also while the program has all of the terminal.
+    in_full_screen: bool,
+}
+
 pub struct State {
     application: adw::Application,
     config: RefCell<Config>,
     /// `None` in tests, which never write a person's settings.
     config_path: Option<PathBuf>,
     pub look: Rc<Look>,
-    pub history: Rc<RefCell<History>>,
+    /// What the terminals go by.
+    pub shared: Rc<Shared>,
     windows: RefCell<Vec<Rc<TerminalWindow>>>,
     last_focused: RefCell<Weak<TerminalWindow>>,
     next_tab_id: Cell<u64>,
@@ -48,7 +58,7 @@ pub struct State {
     /// The shortcut editor is waiting for a key.
     accelerators_suspended: Cell<bool>,
     /// The installed shortcuts, parsed: a running program doesn't get these.
-    accelerators: RefCell<Vec<(gdk::Key, gdk::ModifierType)>>,
+    accelerators: RefCell<Vec<Accelerator>>,
     desktop_keys: Vec<KeyBind>,
 }
 
@@ -88,10 +98,11 @@ impl State {
             let bash = gtk::glib::home_dir().join(".bash_history");
             History::new(history::default_path(), Some(bash))
         };
+        let look = Look::new(&config);
         let state = Rc::new(Self {
-            history: Rc::new(RefCell::new(history)),
             application: application.clone(),
-            look: Look::new(&config),
+            shared: Shared::new(look.clone(), history, &config),
+            look,
             config: RefCell::new(config),
             config_path,
             windows: RefCell::default(),
@@ -171,7 +182,13 @@ impl State {
             let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
             self.set_accelerators(name, &keys);
             if !command::is_for_the_box(name) {
-                parsed.extend(keys.iter().filter_map(|key| gtk::accelerator_parse(*key)));
+                let in_full_screen = !command::is_for_the_blocks(name);
+                let keys = keys.iter().filter_map(|key| gtk::accelerator_parse(*key));
+                parsed.extend(keys.map(|(key, mods)| Accelerator {
+                    key,
+                    mods,
+                    in_full_screen,
+                }));
             }
         }
         *self.accelerators.borrow_mut() = parsed;
@@ -184,11 +201,11 @@ impl State {
 
     /// Whether this key press is a shortcut of the app that a running program
     /// doesn't get. It is told apart as GTK tells its own shortcuts (gtk-4.22.4/gtk/gtkshortcuttrigger.c).
-    pub fn is_shortcut(&self, event: &gdk::KeyEvent) -> bool {
-        self.accelerators
-            .borrow()
-            .iter()
-            .any(|(key, mods)| event.matches(*key, *mods) == gdk::KeyMatch::Exact)
+    pub fn is_shortcut(&self, event: &gdk::KeyEvent, full_screen: bool) -> bool {
+        self.accelerators.borrow().iter().any(|it| {
+            (it.in_full_screen || !full_screen)
+                && event.matches(it.key, it.mods) == gdk::KeyMatch::Exact
+        })
     }
 
     /// Clear every shortcut while the shortcut editor waits for a key. GTK runs
@@ -390,10 +407,23 @@ impl State {
     }
 
     fn next_reading_colors(&self) {
-        let now = self.reading_colors();
-        let at = READING_COLORS.iter().position(|value| *value == now);
-        let next = at.map_or(0, |at| (at + 1) % READING_COLORS.len());
-        self.set_reading_colors(READING_COLORS[next]);
+        self.set_reading_colors(next_of(READING_COLORS, &self.reading_colors()));
+    }
+
+    /// Set one of the settings the terminals go by.
+    fn set_shared(&self, key: &str, value: &str) {
+        let mut config = self.config.borrow_mut();
+        match key {
+            "when_one_fails" => config.when_one_fails = value.to_string(),
+            "newest_block" => config.newest_block = value.to_string(),
+            _ => return,
+        }
+        self.shared.take(&config);
+        drop(config);
+        for window in self.window_list() {
+            window.settings_changed();
+        }
+        self.save(|path| config::write_string(path, key, value));
     }
 
     pub fn title_bar_mode(&self) -> TitleBarMode {
@@ -549,6 +579,16 @@ impl State {
                     self.set_title_bar(mode);
                 }
             }
+            "terminal.when-one-fails" => self.set_shared("when_one_fails", text("value")),
+            "terminal.when-one-fails-next" => {
+                let now = self.config.borrow().when_one_fails.clone();
+                self.set_shared("when_one_fails", next_of(WHEN_ONE_FAILS, &now));
+            }
+            "terminal.newest-block" => self.set_shared("newest_block", text("value")),
+            "terminal.newest-block-next" => {
+                let now = self.config.borrow().newest_block.clone();
+                self.set_shared("newest_block", next_of(NEWEST_BLOCK, &now));
+            }
             "view.interface-font" => self.set_font(false, Some(text("font"))),
             "view.interface-font-default" => self.set_font(false, None),
             "view.text-font" => self.set_font(true, Some(text("font"))),
@@ -581,6 +621,17 @@ impl State {
             "terminal.paste" => window.focused_terminal().paste(),
             "terminal.previous-command" => window.focused_terminal().walk_history(true),
             "terminal.next-command" => window.focused_terminal().walk_history(false),
+            "terminal.page-up" => window.focused_terminal().go_by_page(true),
+            "terminal.page-down" => window.focused_terminal().go_by_page(false),
+            "block.previous" => window.focused_terminal().go(true),
+            "block.next" => window.focused_terminal().go(false),
+            "block.copy" => window.focused_terminal().copy_block(What::Both),
+            "block.copy-command" => window.focused_terminal().copy_block(What::Command),
+            "block.copy-output" => window.focused_terminal().copy_block(What::Output),
+            "block.run-again" => window.focused_terminal().run_again(),
+            "block.fold" => window.focused_terminal().fold_block(),
+            "block.fold-all" => window.focused_terminal().fold_all(true),
+            "block.unfold-all" => window.focused_terminal().fold_all(false),
             "group.split" => window.group_split(),
             "group.add-tab" => window.group_add_tab(number("index")),
             "group.close" => window.close_focused_group(),
@@ -605,6 +656,12 @@ impl State {
             other => crate::log!("command", "{other} does nothing yet"),
         }
     }
+}
+
+/// The value after this one, and after the last the first.
+fn next_of(values: &[&'static str], now: &str) -> &'static str {
+    let at = values.iter().position(|value| *value == now);
+    values[at.map_or(0, |at| (at + 1) % values.len())]
 }
 
 fn action_name(command: &str) -> String {
@@ -655,10 +712,32 @@ mod tests {
         let accelerators = ui.state().accelerators.borrow();
         let kept = |key: &str| {
             let key = gtk::accelerator_parse(key).expect("a key");
-            accelerators.contains(&key)
+            accelerators.iter().any(|it| (it.key, it.mods) == key)
         };
         assert!(kept("<Control><Shift>v") && kept("<Control>Page_Up"));
         assert!(!kept("<Control>Up") && !kept("<Control>Down"));
+        // These are about the list of blocks, which a full-screen program hides.
+        let in_full_screen = |key: &str| {
+            let key = gtk::accelerator_parse(key).expect("a key");
+            let mut all = accelerators.iter();
+            all.any(|it| (it.key, it.mods) == key && it.in_full_screen)
+        };
+        assert!(kept("<Shift>Page_Up") && !in_full_screen("<Shift>Page_Up"));
+        assert!(!in_full_screen("<Control><Shift>r"));
+        assert!(in_full_screen("<Control><Shift>v"));
+    }
+
+    #[gtk::test]
+    fn the_switch_for_a_list_reaches_every_terminal() {
+        let ui = hidden_window();
+        let state = ui.state();
+        assert!(state.shared.stop_if_one_fails.get(), "on from the start");
+        state.dispatch(Caller::Ui, Invocation::new("terminal.when-one-fails-next"));
+        assert!(!state.shared.stop_if_one_fails.get());
+        assert_eq!(state.config().when_one_fails, "go-on");
+        let stop = Invocation::new("terminal.when-one-fails").arg("value", "stop");
+        state.dispatch(Caller::Ui, stop);
+        assert!(state.shared.stop_if_one_fails.get());
     }
 
     #[gtk::test]

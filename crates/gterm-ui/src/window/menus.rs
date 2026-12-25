@@ -8,6 +8,7 @@ use gtk::prelude::*;
 use gtk::{gdk, glib};
 
 use super::TerminalWindow;
+use crate::look::css::menu_panel_height;
 use gterm_core::command::{Caller, Invocation};
 use gterm_core::workspace::{GroupId, TabId};
 
@@ -23,9 +24,21 @@ impl Menu {
     fn new(ui: &Rc<TerminalWindow>, anchor: &gtk::Widget, x: f64, y: f64) -> Self {
         let popover = gtk::Popover::new();
         popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        // Beside the point, GTK moves it up when there isn't enough room below.
+        // Under the point it would run past the edge of the screen
+        // (gtk-4.22.4/gtk/gtkpopover.c, create_popup_layout).
+        popover.set_position(gtk::PositionType::Right);
+        popover.set_valign(gtk::Align::Start);
         let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
         list.add_css_class("gl-menu");
-        popover.set_child(Some(&list));
+        let scroller = gtk::ScrolledWindow::new();
+        scroller.add_css_class("gl-menu-scroll");
+        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroller.set_propagate_natural_height(true);
+        scroller
+            .set_max_content_height(menu_panel_height(screen_height(anchor), ui.state().scale()));
+        scroller.set_child(Some(&list));
+        popover.set_child(Some(&scroller));
         Self {
             ui: Rc::downgrade(ui),
             popover,
@@ -79,6 +92,15 @@ impl Menu {
     }
 }
 
+/// How high the screen is that this widget is on.
+fn screen_height(widget: &gtk::Widget) -> i32 {
+    widget
+        .native()
+        .and_then(|native| native.surface())
+        .and_then(|surface| widget.display().monitor_at_surface(&surface))
+        .map_or(0, |monitor| monitor.geometry().height())
+}
+
 fn run(ui: &Rc<TerminalWindow>, command: &str) {
     ui.state().dispatch(Caller::Ui, Invocation::new(command));
 }
@@ -111,6 +133,15 @@ impl TerminalWindow {
             return;
         };
         let menu = Menu::new(self, &terminal.output_widget(), x.into(), y.into());
+        let on_block = |label: &str, enabled: bool, block: u64, command: &'static str| {
+            let terminal = Rc::downgrade(&terminal);
+            menu.entry(label, enabled, move |ui| {
+                ui.focus_view(id);
+                if let Some(terminal) = terminal.upgrade() {
+                    terminal.act_on(block, || run(ui, command));
+                }
+            });
+        };
         for (label, command, enabled) in [
             ("Copy", "terminal.copy", terminal.has_selection()),
             ("Paste", "terminal.paste", true),
@@ -119,6 +150,36 @@ impl TerminalWindow {
                 ui.focus_view(id);
                 run(ui, command);
             });
+        }
+        if let Some(block) = terminal.under(y.into()).filter(|it| it.is_command) {
+            menu.rule();
+            menu.note(&terminal.command_name(block.id));
+            let done = !block.running;
+            let fold = if block.folded {
+                "Unfold Output"
+            } else {
+                "Fold Output"
+            };
+            for (label, enabled, command) in [
+                ("Copy Command and Output", true, "block.copy"),
+                ("Copy Command", true, "block.copy-command"),
+                ("Copy Output", block.has_output, "block.copy-output"),
+                (
+                    "Run Again",
+                    done && !terminal.is_one_program(),
+                    "block.run-again",
+                ),
+                (fold, done && block.has_output, "block.fold"),
+            ] {
+                on_block(label, enabled, block.id, command);
+            }
+            menu.rule();
+            for (label, command) in [
+                ("Fold All", "block.fold-all"),
+                ("Unfold All", "block.unfold-all"),
+            ] {
+                on_block(label, true, block.id, command);
+            }
         }
         menu.open();
     }

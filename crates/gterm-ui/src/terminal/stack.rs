@@ -3,6 +3,10 @@
 //! Where each block goes: the arithmetic of the output list, with no widget in
 //! it. Everything is in pixels from the top of the list, as `f64`: a day's
 //! output is more pixels tall than an `f32` can count.
+//!
+//! A block has a number, by its age, that stays. Its *place*, counted from the
+//! top of the list, is the same number, or the other way round with the newest
+//! on top.
 
 use std::ops::Range;
 
@@ -43,17 +47,26 @@ pub struct Spot {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stack {
+    /// From the top down.
     places: Vec<Place>,
     pub height: f64,
+    newest_on_top: bool,
+    pad: f64,
 }
 
 impl Stack {
-    /// Stack blocks from the top down, each as `(has a header, rows)`.
-    pub fn new(blocks: impl IntoIterator<Item = (bool, usize)>, sizes: &Sizes) -> Self {
+    /// Stack these blocks, the oldest first, each as `(has a header, rows)`.
+    pub fn new(blocks: Vec<(bool, usize)>, newest_on_top: bool, sizes: &Sizes) -> Self {
         let mut top = sizes.pad;
-        let places: Vec<Place> = blocks
-            .into_iter()
-            .map(|(header, rows)| {
+        let count = blocks.len();
+        let places: Vec<Place> = (0..count)
+            .map(|place| {
+                let block = if newest_on_top {
+                    count - 1 - place
+                } else {
+                    place
+                };
+                let (header, rows) = blocks[block];
                 let rows_top = top + if header { sizes.header } else { 0.0 };
                 let bottom = rows_top + rows as f64 * sizes.cell_height;
                 let place = Place {
@@ -69,15 +82,35 @@ impl Stack {
         let height = places
             .last()
             .map_or(2.0 * sizes.pad, |last| last.bottom + sizes.pad);
-        Self { places, height }
+        Self {
+            places,
+            height,
+            newest_on_top,
+            pad: sizes.pad,
+        }
     }
 
-    pub fn place(&self, index: usize) -> Option<&Place> {
-        self.places.get(index)
+    /// A block's place, or the block at a place.
+    pub fn swap(&self, number: usize) -> usize {
+        if self.newest_on_top {
+            self.places.len().wrapping_sub(1).wrapping_sub(number)
+        } else {
+            number
+        }
     }
 
-    /// The blocks that show in a view `page` tall, scrolled to `value`.
-    pub fn visible(&self, value: f64, page: f64) -> Range<usize> {
+    pub fn place(&self, block: usize) -> Option<&Place> {
+        self.places.get(self.swap(block))
+    }
+
+    /// The blocks that show in a view `page` tall, scrolled to `value`, from
+    /// the top down.
+    pub fn visible(&self, value: f64, page: f64) -> Vec<usize> {
+        let places = self.visible_places(value, page);
+        places.map(|place| self.swap(place)).collect()
+    }
+
+    fn visible_places(&self, value: f64, page: f64) -> Range<usize> {
         let first = self.places.partition_point(|place| place.bottom <= value);
         let last = self
             .places
@@ -91,7 +124,50 @@ impl Stack {
         let index = self.places.partition_point(|place| place.bottom <= value);
         self.places
             .get(index)
-            .map(|place| (index, value - place.top))
+            .map(|place| (self.swap(index), value - place.top))
+    }
+
+    /// Where to scroll to for the newest output, which is the end of the newest
+    /// block.
+    pub fn newest(&self, page: f64) -> f64 {
+        let last = (self.height - page).max(0.0);
+        match self.places.first().filter(|_| self.newest_on_top) {
+            Some(newest) => (newest.bottom + self.pad - page).clamp(0.0, last),
+            None => last,
+        }
+    }
+
+    /// The furthest the list scrolls.
+    pub fn last_value(&self, page: f64) -> f64 {
+        (self.height - page).max(0.0)
+    }
+
+    /// Whether the view is at the newest output, so that it should stay there as
+    /// more comes. A pixel of rounding still counts.
+    pub fn is_at_newest(&self, value: f64, page: f64) -> bool {
+        let newest = self.newest(page);
+        value >= newest - 1.0 && (!self.newest_on_top || value <= newest + 1.0)
+    }
+
+    /// The block at `y`, or the one above if that is between two.
+    pub fn block_at(&self, y: f64) -> Option<usize> {
+        let above = self.places.partition_point(|place| place.top <= y);
+        above.checked_sub(1).map(|place| self.swap(place))
+    }
+
+    /// The nearest block above or below `from`, of those that count, by the top
+    /// of its place.
+    pub fn next(&self, from: f64, up: bool, counts: impl Fn(usize) -> bool) -> Option<usize> {
+        let place = self.places.partition_point(|place| place.top < from);
+        let counts = |place: &usize| counts(self.swap(*place));
+        let found = if up {
+            (0..place).rev().find(counts)
+        } else {
+            (place..self.places.len())
+                .filter(|place| self.places[*place].top > from)
+                .find(counts)
+        };
+        found.map(|place| self.swap(place))
     }
 
     /// What is at a point, `y` from the top of the list. Beside a row it's the
@@ -105,8 +181,8 @@ impl Stack {
         block: impl Fn(usize) -> (u16, f64),
     ) -> Option<Spot> {
         let above = self.places.partition_point(|place| place.top <= y);
-        let index = above.saturating_sub(1);
-        let place = self.places.get(index)?;
+        let place = self.places.get(above.saturating_sub(1))?;
+        let index = self.swap(above.saturating_sub(1));
         let (columns, heading) = block(index);
         let x = x - sizes.pad;
         let has_heading = place.rows_top > place.top;
@@ -127,8 +203,7 @@ impl Stack {
 
     /// The scroll position that brings an anchor back.
     pub fn at_anchor(&self, (index, offset): (usize, f64)) -> Option<f64> {
-        self.places
-            .get(index)
+        self.place(index)
             .map(|place| place.top + offset.min(place.bottom - place.top))
     }
 }
@@ -177,17 +252,6 @@ pub fn spot_in(x: f64, y: f64, rows: usize, columns: u16, sizes: &Sizes) -> Spot
     }
 }
 
-/// The furthest the list scrolls.
-pub fn last_value(height: f64, page: f64) -> f64 {
-    (height - page).max(0.0)
-}
-
-/// Whether the view is at the end, so that it should stay there as output
-/// comes. A pixel of rounding still counts.
-pub fn is_at_end(value: f64, height: f64, page: f64) -> bool {
-    value >= last_value(height, page) - 1.0
-}
-
 /// How many cells fit, as `(columns, rows)`. `above` is what else has to fit in
 /// the height: a header, so that a program's full page shows under it.
 pub fn cells(width: f64, height: f64, above: f64, sizes: &Sizes) -> (u16, u16) {
@@ -211,9 +275,21 @@ mod tests {
         pad: 8.0,
     };
 
+    const THREE: [(bool, usize); 3] = [(true, 2), (true, 19), (false, 2)];
+
+    fn stacked(blocks: &[(bool, usize)]) -> Stack {
+        Stack::new(blocks.to_vec(), false, &SIZES)
+    }
+
     fn three() -> Stack {
         // Tops at 8, 90 and 512; 560 tall.
-        Stack::new([(true, 2), (true, 19), (false, 2)], &SIZES)
+        stacked(&THREE)
+    }
+
+    /// The same with the newest on top: tops at 60, 142 and 8 for the three.
+    fn turned() -> Stack {
+        let blocks = vec![(true, 19), (true, 2), (false, 2)];
+        Stack::new(blocks, true, &SIZES)
     }
 
     #[test]
@@ -235,18 +311,18 @@ mod tests {
         let note = stack.place(2).expect("the third");
         assert_eq!((note.top, note.rows_top), (512.0, 512.0), "no header");
         assert_eq!(stack.height, note.bottom + 8.0);
-        assert_eq!(Stack::new([], &SIZES).height, 16.0);
+        assert_eq!(stacked(&[]).height, 16.0);
     }
 
     #[test]
     fn only_blocks_in_view_are_visible() {
         let stack = three();
-        assert_eq!(stack.visible(0.0, 100.0), 0..2);
-        assert_eq!(stack.visible(78.0, 10.0), 1..1, "the gap between two");
-        assert_eq!(stack.visible(200.0, 100.0), 1..2);
-        assert_eq!(stack.visible(495.0, 100.0), 1..3);
-        assert_eq!(stack.visible(9000.0, 100.0), 3..3);
-        assert_eq!(Stack::default().visible(0.0, 100.0), 0..0);
+        assert_eq!(stack.visible(0.0, 100.0), [0, 1]);
+        assert_eq!(stack.visible(78.0, 10.0), [0; 0], "the gap between two");
+        assert_eq!(stack.visible(200.0, 100.0), [1]);
+        assert_eq!(stack.visible(495.0, 100.0), [1, 2]);
+        assert_eq!(stack.visible(9000.0, 100.0), [0; 0]);
+        assert_eq!(Stack::default().visible(0.0, 100.0), [0; 0]);
     }
 
     #[test]
@@ -263,20 +339,70 @@ mod tests {
 
     #[test]
     fn the_view_stays_at_the_end_or_on_what_is_being_read() {
-        assert_eq!(last_value(50.0, 100.0), 0.0);
-        assert!(is_at_end(0.0, 50.0, 100.0));
-        assert!(is_at_end(399.5, 500.0, 100.0));
-        assert!(!is_at_end(380.0, 500.0, 100.0));
+        let short = stacked(&[(false, 1)]);
+        assert_eq!((short.newest(100.0), short.last_value(100.0)), (0.0, 0.0));
+        assert!(short.is_at_newest(0.0, 100.0));
+        let before = three();
+        assert_eq!(before.newest(100.0), 460.0);
+        assert!(before.is_at_newest(459.5, 100.0));
+        assert!(!before.is_at_newest(440.0, 100.0));
 
         // Halfway down the second block when the first grows by ten rows.
-        let before = three();
         let anchor = before.anchor(200.0).expect("an anchor");
-        let after = Stack::new([(true, 12), (true, 19), (false, 2)], &SIZES);
+        let after = stacked(&[(true, 12), (true, 19), (false, 2)]);
         assert_eq!(after.at_anchor(anchor), Some(400.0));
         // The block itself got shorter than where the view was.
-        let after = Stack::new([(true, 2), (true, 1), (false, 2)], &SIZES);
+        let after = stacked(&[(true, 2), (true, 1), (false, 2)]);
         assert_eq!(after.at_anchor(anchor), Some(140.0));
         assert_eq!(before.anchor(9000.0), None);
+    }
+
+    #[test]
+    fn with_the_newest_on_top_the_list_is_turned_round() {
+        let turned = turned();
+        let tops: Vec<f64> = (0..3)
+            .map(|block| turned.place(block).expect("a place").top)
+            .collect();
+        assert_eq!(tops, [142.0, 60.0, 8.0]);
+        assert_eq!(turned.visible(0.0, 100.0), [2, 1]);
+        assert_eq!(turned.visible(200.0, 100.0), [0]);
+        // The newest output is the end of the first one. It fits, so the view
+        // stays at the top.
+        assert_eq!(turned.newest(100.0), 0.0);
+        assert!(turned.is_at_newest(0.5, 100.0) && !turned.is_at_newest(30.0, 100.0));
+        // It grows past the view, which goes along with its end.
+        let blocks = vec![(true, 19), (true, 2), (false, 12)];
+        let grown = Stack::new(blocks, true, &SIZES);
+        assert_eq!(grown.place(2).expect("a place").bottom, 248.0);
+        assert_eq!(grown.newest(100.0), 156.0);
+        assert!(!grown.is_at_newest(0.0, 100.0) && !grown.is_at_newest(200.0, 100.0));
+
+        // What is being read stays put when a new block comes on top of it.
+        let anchor = turned.anchor(200.0).expect("in the oldest");
+        assert_eq!(anchor, (0, 58.0));
+        let blocks = vec![(true, 19), (true, 2), (false, 2), (true, 5)];
+        let more = Stack::new(blocks, true, &SIZES);
+        let place = more.place(0).expect("a place");
+        assert_eq!(more.at_anchor(anchor), Some(place.top + 58.0));
+    }
+
+    #[test]
+    fn the_next_block_is_the_nearest_that_counts() {
+        let stack = three();
+        let all = |_| true;
+        assert_eq!(stack.next(90.0, true, all), Some(0));
+        assert_eq!(stack.next(90.0, false, all), Some(2));
+        assert_eq!(stack.next(90.0, false, |block| block != 2), None);
+        assert_eq!(stack.next(8.0, true, all), None);
+        assert_eq!(stack.next(300.0, true, all), Some(1), "from inside it");
+        // On top is newer when the list is turned round.
+        assert_eq!(turned().next(60.0, true, all), Some(2));
+        assert_eq!(turned().next(60.0, false, all), Some(0));
+
+        assert_eq!(stack.block_at(2.0), None);
+        assert_eq!(stack.block_at(85.0), Some(0), "between two");
+        assert_eq!(stack.block_at(9000.0), Some(2));
+        assert_eq!(turned().block_at(9.0), Some(2));
     }
 
     #[test]
@@ -310,7 +436,7 @@ mod tests {
             "below them all"
         );
 
-        let quiet = Stack::new([(true, 0), (true, 1)], &SIZES);
+        let quiet = super::Stack::new(vec![(true, 0), (true, 1)], false, &SIZES);
         let under = quiet.spot(8.0, 45.0, &SIZES, |_| (40, 60.0));
         assert_eq!(
             under.map(|spot| (spot.cell, spot.after)),
@@ -321,9 +447,9 @@ mod tests {
 
     #[test]
     fn a_very_long_list_still_places_its_last_row_exactly() {
-        let stack = Stack::new((0..3000).map(|_| (true, 100_000)), &SIZES);
+        let stack = stacked(&vec![(true, 100_000); 3000]);
         let last = stack.place(2999).expect("the last");
-        let value = last_value(stack.height, 100.0);
+        let value = stack.last_value(100.0);
         assert_eq!(last.rows_in(value, 100.0, 20.0).end, 100_000);
         assert_eq!(last.bottom + 8.0 - value, 100.0);
     }

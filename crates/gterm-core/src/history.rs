@@ -66,7 +66,7 @@ impl History {
         now: SystemTime,
     ) -> io::Result<Option<Rc<str>>> {
         let command = command.trim_end().trim_start_matches('\n');
-        if command.is_empty() || command.starts_with([' ', '\t']) || command.len() > LONGEST {
+        if command.is_empty() || is_private(command) || command.len() > LONGEST {
             return Ok(None);
         }
         // If the file can't be used, the commands can still be found again until
@@ -262,6 +262,22 @@ impl Walk {
     }
 }
 
+/// A command that starts with a space isn't kept. Bash leaves it out as well.
+fn is_private(command: &str) -> bool {
+    command.starts_with([' ', '\t'])
+}
+
+/// What to keep of a text that is made of these commands: all of it, as it was
+/// written, unless one of them isn't to be kept. Then it's the others.
+pub fn to_keep(text: &str, commands: &[String]) -> String {
+    if !commands.iter().any(|command| is_private(command)) {
+        return text.trim().to_string();
+    }
+    let others = commands.iter().map(String::as_str);
+    let others: Vec<&str> = others.filter(|command| !is_private(command)).collect();
+    others.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +315,21 @@ mod tests {
     fn texts(history: &mut History) -> Vec<String> {
         let commands = history.commands().expect("readable");
         commands.iter().map(|command| command.to_string()).collect()
+    }
+
+    #[test]
+    fn a_private_command_is_kept_out_wherever_it_is_in_a_list() {
+        let kept = |text: &str, commands: &[&str]| {
+            let commands: Vec<String> = commands.iter().map(|it| it.to_string()).collect();
+            to_keep(text, &commands)
+        };
+        // Comments stay, and blank lines around it go.
+        let text = "# build\nmake\n\nfor i in 1; do\n  ls\ndone";
+        let commands = ["make", "for i in 1; do\n  ls\ndone"];
+        assert_eq!(kept(&format!("  \n{text}\n"), &commands), text);
+        let list = ["ls", " export KEY=1", "make", "\tpwd"];
+        assert_eq!(kept(&list.join("\n"), &list), "ls\nmake");
+        assert_eq!(kept(" export KEY=1", &[" export KEY=1"]), "");
     }
 
     fn add(history: &mut History, command: &str) -> Option<Rc<str>> {

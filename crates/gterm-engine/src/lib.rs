@@ -5,7 +5,8 @@
 //!
 //! - [`session`] is what a tile talks to.
 //! - [`blocks`] holds the rules for blocks, with no terminal in them.
-//! - [`shell`] starts bash with our markers, and [`pty`] runs it.
+//! - [`shell`] starts bash with our markers, and [`pty`] runs it. [`split`] asks
+//!   bash where each command in a text ends.
 //! - [`vt`] is one terminal and the picture drawn from it, and [`select`] what is
 //!   selected in it. [`keys`] and [`mouse`] turn what the person does into bytes.
 //!   All four stand on `sys`, the bindings to libghostty-vt.
@@ -20,5 +21,6 @@ pub mod pty;
 pub mod select;
 pub mod session;
 pub mod shell;
+pub mod split;
 mod sys;
 pub mod vt;

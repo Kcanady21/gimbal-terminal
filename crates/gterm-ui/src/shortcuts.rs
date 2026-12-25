@@ -26,9 +26,10 @@ use crate::window::TerminalWindow;
 use gterm_core::command::{self, Caller, Invocation};
 use gterm_core::config::{Config, default_shortcuts};
 
-const HINT: &str = "These keys work in Gimbal Terminal even while a program runs. Only Previous \
-                    and Next command are for the command box alone. A shortcut your desktop \
-                    already uses never reaches it, so pick another one.";
+const HINT: &str = "These keys work in Gimbal Terminal even while a program runs. Bringing back \
+                    a command works in the command box only, and a full-screen program gets \
+                    the keys for output. A shortcut your desktop already uses never reaches \
+                    it, so pick another one.";
 
 const PRINTABLE_REFUSAL: &str = "Add Ctrl, Alt or Super to a letter or number.";
 const TAB_REFUSAL: &str = "Tab and Return need Ctrl, Alt or Super.";
@@ -174,8 +175,30 @@ pub const NAMES: &[(&str, &str)] = &[
     ("tab.previous", "Previous tab"),
     ("terminal.copy", "Copy"),
     ("terminal.paste", "Paste"),
-    ("terminal.previous-command", "Previous command"),
-    ("terminal.next-command", "Next command"),
+    (
+        "terminal.previous-command",
+        "Bring back the previous command",
+    ),
+    ("terminal.next-command", "Bring back the next command"),
+    (
+        "terminal.when-one-fails-next",
+        "Stop a list if one fails, or go on",
+    ),
+    ("terminal.page-up", "Scroll up by a page"),
+    ("terminal.page-down", "Scroll down by a page"),
+    (
+        "terminal.newest-block-next",
+        "Newest command at the top or bottom",
+    ),
+    ("block.previous", "Go to the command above"),
+    ("block.next", "Go to the command below"),
+    ("block.copy", "Copy the command and its output"),
+    ("block.copy-command", "Copy the command"),
+    ("block.copy-output", "Copy the output"),
+    ("block.run-again", "Run the command again"),
+    ("block.fold", "Fold or unfold the output"),
+    ("block.fold-all", "Fold all output"),
+    ("block.unfold-all", "Unfold all output"),
     ("group.split", "Split the view"),
     ("group.close", "Close the split group"),
     ("split.new-tile", "New pane"),
@@ -238,15 +261,17 @@ pub enum Group {
     Tabs,
     Panes,
     Terminal,
+    Blocks,
     View,
     App,
 }
 
 impl Group {
-    pub const ALL: [Group; 5] = [
+    pub const ALL: [Group; 6] = [
         Group::Tabs,
         Group::Panes,
         Group::Terminal,
+        Group::Blocks,
         Group::View,
         Group::App,
     ];
@@ -256,6 +281,7 @@ impl Group {
             Self::Tabs => "Tabs",
             Self::Panes => "Panes",
             Self::Terminal => "Terminal",
+            Self::Blocks => "Commands and Output",
             Self::View => "View",
             Self::App => "App",
         }
@@ -269,6 +295,7 @@ pub fn group_for(command: &str) -> Group {
         "tab" => Group::Tabs,
         "group" | "split" => Group::Panes,
         "terminal" => Group::Terminal,
+        "block" => Group::Blocks,
         "view" => Group::View,
         _ => Group::App,
     }

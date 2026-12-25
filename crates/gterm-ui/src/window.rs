@@ -28,6 +28,7 @@ use crate::title_bar::{
     title_bar_shell, window_decoration,
 };
 use gterm_core::APP_NAME;
+use gterm_core::command::{Caller, Invocation};
 use gterm_core::config::TitleBarMode;
 use gterm_core::workspace::{
     self, AddColumn, Drop, FocusDir, GroupId, SplitLayout, TabId, WorkspaceError, add_column_plan,
@@ -110,12 +111,7 @@ impl TerminalWindow {
         area.set_vexpand(true);
         root.append(&area);
 
-        let first = TerminalTile::new(
-            state.next_tab_id(),
-            start,
-            state.look.clone(),
-            state.history.clone(),
-        );
+        let first = TerminalTile::new(state.next_tab_id(), start, &state.shared);
         let ui = Rc::new(Self {
             blur: RefCell::new(Blur::attach(window.upcast_ref(), scale, state.opacity())),
             window,
@@ -224,7 +220,7 @@ impl TerminalWindow {
         else {
             return false;
         };
-        if pressed && self.state.is_shortcut(&event) {
+        if pressed && self.state.is_shortcut(&event, terminal.is_full_screen()) {
             return false;
         }
         terminal.key_event(&event, pressed)
@@ -300,6 +296,10 @@ impl TerminalWindow {
                 }
             }
             Notice::Menu(x, y) => self.terminal_menu(id, x, y),
+            Notice::Command(name) => {
+                self.focus_view(id);
+                self.state.dispatch(Caller::Ui, Invocation::new(name));
+            }
             Notice::Over => {
                 // The terminal is telling us this itself, so it can't go yet.
                 let weak = Rc::downgrade(self);
@@ -625,8 +625,7 @@ impl TerminalWindow {
         let terminal = TerminalTile::new(
             self.state.next_tab_id(),
             Start::shell(&self.current_folder()),
-            self.state.look.clone(),
-            self.state.history.clone(),
+            &self.state.shared,
         );
         let id = id_of(&terminal);
         if let Err(error) = place(&mut self.model.borrow_mut(), id) {
@@ -926,6 +925,13 @@ impl TerminalWindow {
 
     pub fn set_opacity(&self, opacity: f64) {
         self.blur.borrow_mut().set_opacity(opacity);
+    }
+
+    /// One of the settings all terminals go by has changed.
+    pub fn settings_changed(&self) {
+        for terminal in self.terminals.borrow().iter() {
+            terminal.settings_changed();
+        }
     }
 
     pub fn restyle(&self) {

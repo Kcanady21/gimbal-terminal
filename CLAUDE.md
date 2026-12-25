@@ -96,7 +96,7 @@ desktop's own display.**
   desktop or the settings; durations go through `motion::ms`. Only `look/` builds
   CSS.
 - **Nothing that is measured may get slower by more than a tenth.** The numbers
-  are in `docs/notes/M1.md` and `M2.md`.
+  are in `docs/notes/`, the newest in `M3.md`.
 - **No new dependency without a reason,** pinned with `=x.y.z`.
 - **License header** in every source file:
   `// SPDX-License-Identifier: GPL-3.0-or-later`.

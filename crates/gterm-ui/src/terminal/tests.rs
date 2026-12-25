@@ -51,9 +51,9 @@ impl Rig {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir(&folder).expect("a scratch folder");
-        let look = Look::new(&gterm_core::config::Config::default());
-        let history = Rc::new(RefCell::new(History::nowhere()));
-        let tile = TerminalTile::new(1, Start::shell(&folder), look, history);
+        let config = Config::default();
+        let shared = Shared::new(Look::new(&config), History::nowhere(), &config);
+        let tile = TerminalTile::new(1, Start::shell(&folder), &shared);
         let notices = Rc::new(RefCell::new(Vec::new()));
         let heard = notices.clone();
         tile.connect_notice(move |notice| heard.borrow_mut().push(notice));
@@ -76,7 +76,7 @@ impl Rig {
 
     /// Another terminal that shares this one's settings and history.
     fn another(&self, start: Start) -> Rc<TerminalTile> {
-        TerminalTile::new(2, start, self.tile.look.clone(), self.tile.history.clone())
+        TerminalTile::new(2, start, &self.tile.shared)
     }
 
     fn with<T>(&self, read: impl FnOnce(&mut Session) -> T) -> T {
@@ -93,7 +93,19 @@ impl Rig {
     fn send(&self, text: &str) {
         self.tile.view.buffer().set_text(text);
         self.tile.run_box();
-        assert_eq!(self.box_text(), "", "the box is emptied");
+        wait("the box to be emptied", || self.box_text().is_empty());
+    }
+
+    /// What the box has to say.
+    fn said(&self) -> Option<String> {
+        let said = &self.tile.below.said;
+        (said.get_visible() && self.tile.below.row.get_visible()).then(|| said.text().into())
+    }
+
+    /// The commands of the blocks, and how each went.
+    fn went(&self) -> Vec<(String, Option<i32>)> {
+        let blocks = self.blocks().into_iter();
+        blocks.map(|(command, _, exit)| (command, exit)).collect()
     }
 
     fn run(&self, text: &str) {
@@ -197,6 +209,21 @@ impl Rig {
         self.tile.pointer_pressed(1, 1, from, state);
         self.tile.pointer_moved(to, state);
         self.tile.pointer_released(to, state);
+    }
+
+    /// Do this to one block, as its buttons and its menu do.
+    fn on_block(&self, index: usize, run: impl FnOnce(&Rc<TerminalTile>)) {
+        let id = self.with(|session| session.blocks()[index].id);
+        self.tile.act_on(id, || run(&self.tile));
+    }
+
+    fn marked(&self) -> Option<usize> {
+        let id = self.tile.output.marked()?;
+        self.with(|session| session.blocks().iter().position(|block| block.id == id))
+    }
+
+    fn scrolled(&self) -> f64 {
+        self.tile.output.vadjustment().expect("one").value()
     }
 
     fn selected(&self) -> Option<String> {
@@ -473,6 +500,9 @@ fn a_quiet_programs_output_is_made_smaller_while_it_runs() {
     rig.send("seq 50000; read x; echo more; read x");
     wait("the output", || rig.running_text().ends_with("50000"));
     let memory = || rig.with(|session| session.running().map_or(0, |it| it.screen.memory()));
+    // The test says when a second has passed.
+    rig.tile.stop_clock();
+    rig.tile.heard_before.set(0);
     let before = memory();
     rig.tile.a_second_passed(); // it has printed a lot in this one
     pass(Duration::from_millis(100));
@@ -728,6 +758,688 @@ fn a_program_that_is_not_there_is_named() {
     assert!(!over.get() && tile.output.is_focus());
 }
 
+#[gtk::test]
+fn several_commands_run_one_after_the_other_with_a_block_each() {
+    let rig = Rig::new();
+    let text = "echo one\nfor i in 1 2; do\n  echo $i\ndone\n\n# and then\ncd /; pwd";
+    rig.send(text);
+    wait("all of them", || {
+        rig.is_waiting() && rig.blocks().len() == 3
+    });
+    let ran = [
+        ("echo one".to_string(), "one".to_string(), Some(0)),
+        (
+            "for i in 1 2; do\n  echo $i\ndone".to_string(),
+            "1\n2".to_string(),
+            Some(0),
+        ),
+        ("cd /; pwd".to_string(), "/".to_string(), Some(0)),
+    ];
+    assert_eq!(rig.blocks(), ran);
+    assert_eq!((rig.box_text().as_str(), rig.said()), ("", None));
+    assert!(rig.box_focused());
+    // They come back as they were written.
+    rig.tile.walk_history(true);
+    assert_eq!(rig.box_text(), text);
+}
+
+#[gtk::test]
+fn a_list_stops_where_one_fails_and_the_rest_can_be_brought_back() {
+    let rig = Rig::new();
+    let all = "echo one\nfalse\necho three\necho four";
+    rig.send(all);
+    wait("its end", || rig.said().is_some());
+    let ran = [
+        ("echo one".to_string(), Some(0)),
+        ("false".to_string(), Some(1)),
+    ];
+    assert_eq!(rig.went(), ran);
+    let said = "“false” failed. The 2 commands after it didn't run.";
+    assert_eq!(rig.said().as_deref(), Some(said));
+    assert_eq!(rig.box_text(), "", "what is typed now is a new command");
+    let back = &rig.tile.below.back;
+    assert!(back.get_visible() && rig.box_focused());
+
+    // It still says so while that is being written.
+    let buffer = rig.tile.view.buffer();
+    buffer.set_text("git st");
+    assert_eq!(rig.said().as_deref(), Some(said));
+    back.emit_clicked();
+    let command = Notice::Command("terminal.previous-command");
+    assert_eq!(rig.notices.borrow().last(), Some(&command));
+    rig.tile.walk_history(true); // as the window does then
+    assert_eq!(rig.box_text(), "false\necho three\necho four");
+    assert!(rig.said().is_none() && !back.get_visible());
+    rig.tile.walk_history(false);
+    assert_eq!(rig.box_text(), "git st");
+
+    // Put right, it goes on from there. Further back is the whole list.
+    let rest = "true\necho three";
+    buffer.set_text(rest);
+    rig.tile.run_box();
+    wait("both", || rig.is_waiting() && rig.blocks().len() == 4);
+    for text in [rest, "false\necho three\necho four", all] {
+        rig.tile.walk_history(true);
+        assert_eq!(rig.box_text(), text);
+    }
+}
+
+#[gtk::test]
+fn with_the_switch_off_the_rest_runs_unless_ctrl_c_was_pressed() {
+    let rig = Rig::new();
+    rig.tile.shared.stop_if_one_fails.set(false);
+    rig.send("false\necho two");
+    wait("both", || rig.is_waiting() && rig.blocks().len() == 2);
+    assert_eq!(rig.said(), None);
+    // Ctrl+C ends it, or it ends itself, as if badly or as if all was well.
+    for (count, command) in [
+        (3, "sleep 1000"),
+        (4, "bash -c 'trap \"exit 1\" INT; cat'"),
+        (5, "bash -c 'trap \"exit 0\" INT; cat'"),
+    ] {
+        rig.send(&format!("{command}\necho never"));
+        wait("the keyboard", || rig.output_focused());
+        rig.press(gdk::Key::c, gdk::ModifierType::CONTROL_MASK);
+        wait("the end", || rig.said().is_some());
+        let said = format!("“{command}” was stopped. The command after it didn't run.");
+        assert_eq!(rig.said(), Some(said));
+        assert_eq!((rig.blocks().len(), rig.box_text().as_str()), (count, ""));
+        assert!(rig.box_focused());
+    }
+    // The next command that runs has nothing to do with it.
+    rig.run("true");
+    assert_eq!(rig.said(), None);
+    // One that takes Ctrl+C as any other key goes on, and so does its list.
+    let asks = "bash -c 'trap \"echo no\" INT; until read -r x; do :; done; echo $x'";
+    rig.send(&format!("{asks}\necho two"));
+    wait("the keyboard", || rig.output_focused());
+    rig.press(gdk::Key::c, gdk::ModifierType::CONTROL_MASK);
+    wait("its answer", || rig.running_text().contains("no"));
+    rig.type_text("a\n");
+    wait("both", || rig.is_waiting() && rig.blocks().len() == 8);
+    assert_eq!(rig.blocks()[7].1, "two");
+}
+
+#[gtk::test]
+fn ctrl_c_stops_a_list_at_any_moment() {
+    let rig = Rig::new();
+    // Each is over before it would get the keyboard.
+    rig.send(&vec!["sleep 0.02"; 200].join("\n"));
+    wait("a few of them", || rig.blocks().len() > 3);
+    assert!(rig.box_focused());
+    rig.tile.interrupt();
+    wait("the end", || rig.said().is_some());
+    let count = rig.blocks().len();
+    assert!(count < 100, "{count}");
+    pass(Duration::from_millis(100));
+    assert_eq!(rig.blocks().len(), count, "and nothing comes after it");
+
+    // Between two commands, while the prompt takes its time.
+    rig.run("PROMPT_COMMAND+=('sleep 0.3')");
+    rig.send("true\necho never");
+    wait("the end of the first", || rig.tile.ended.get().is_some());
+    let now = rig.tile.running_command();
+    assert_eq!(now.as_deref(), Some("true"), "it isn't over yet");
+    rig.tile.interrupt();
+    let said = "Stopped. The last command didn't run.";
+    assert_eq!(rig.said().as_deref(), Some(said));
+    assert!(rig.box_focused());
+    wait("the prompt", || rig.is_waiting());
+    assert_eq!(rig.blocks().last().expect("one").0, "true");
+    assert_eq!(rig.tile.running_command(), None);
+
+    // Before it has started.
+    rig.send("sleep 1000\necho never");
+    assert!(rig.tile.lists.borrow().is_sent() && !rig.tile.wants_keys());
+    rig.tile.interrupt();
+    wait("the end", || {
+        rig.said()
+            .is_some_and(|said| said.starts_with("“sleep 1000” was stopped."))
+    });
+}
+
+#[gtk::test]
+fn what_was_sent_apart_still_runs_and_what_is_being_written_stays() {
+    let rig = Rig::new();
+    rig.send("sleep 0.2; false\necho never");
+    rig.send("echo apart");
+    let buffer = rig.tile.view.buffer();
+    buffer.set_text("half a command");
+    let cursor = 6;
+    buffer.place_cursor(&buffer.iter_at_offset(cursor));
+    wait("both", || rig.is_waiting() && rig.blocks().len() == 2);
+    let ran = [
+        ("sleep 0.2; false".to_string(), Some(1)),
+        ("echo apart".to_string(), Some(0)),
+    ];
+    assert_eq!(rig.went(), ran);
+    assert_eq!(rig.box_text(), "half a command");
+    assert_eq!(buffer.cursor_position(), cursor);
+    let said = "“sleep 0.2; false” failed. The command after it didn't run.";
+    assert_eq!(rig.said().as_deref(), Some(said));
+}
+
+#[gtk::test]
+fn the_keyboard_stays_with_the_programs_of_a_list() {
+    let rig = Rig::new();
+    rig.send("read -s -p 'password: ' x\nread y; echo got $x$y");
+    wait("the keyboard", || rig.output_focused());
+    rig.type_text("a\n");
+    wait("the second", || {
+        rig.blocks().len() == 2 && !rig.is_waiting()
+    });
+    assert!(rig.output_focused(), "from the first moment");
+    rig.type_text("b\n");
+    wait("the end", || rig.is_waiting());
+    assert_eq!(rig.blocks()[1].1, "b\ngot ab");
+    assert!(rig.box_focused());
+}
+
+#[gtk::test]
+fn a_list_takes_the_keyboard_from_the_box_only_once() {
+    let rig = Rig::new();
+    rig.send("read x\nread y\nread z");
+    wait("the keyboard", || rig.output_focused());
+    // The person goes back to the box, to write the next one.
+    rig.tile.view.grab_focus();
+    for count in [2, 3] {
+        rig.type_text("a\n");
+        wait("the next", || {
+            rig.blocks().len() == count && !rig.is_waiting()
+        });
+        pass(2 * KEYBOARD_AFTER);
+        assert!(rig.box_focused());
+    }
+    // Its own programs get it again.
+    rig.type_text("a\n");
+    wait("the end", || rig.is_waiting());
+    rig.send("read x");
+    wait("the keyboard", || rig.output_focused());
+}
+
+#[gtk::test]
+fn what_is_typed_while_a_list_runs_is_not_lost() {
+    let rig = Rig::new();
+    rig.send("sleep 0.3\necho two\nsleep 0.3\necho four");
+    wait("the keyboard", || rig.output_focused());
+    rig.type_text("ls");
+    wait("the text", || rig.box_text() == "ls");
+    wait("the third", || rig.blocks().len() == 3 && !rig.is_waiting());
+    rig.type_text("x");
+    wait("the last", || rig.is_waiting() && rig.blocks().len() == 4);
+    assert_eq!(rig.box_text(), "lsx");
+    let shown: Vec<String> = rig.blocks().into_iter().map(|block| block.1).collect();
+    assert_eq!(shown, ["ls", "two", "x", "four"], "and isn't run");
+
+    // While bash still reads a long list, too.
+    let list: Vec<String> = (0..200).map(|n| format!("true {n}")).collect();
+    let buffer = rig.tile.view.buffer();
+    buffer.set_text(&list.join("\n"));
+    rig.tile.run_box();
+    assert!(!rig.box_text().is_empty(), "it is still at it");
+    buffer.insert(&mut buffer.end_iter(), "echo last");
+    rig.tile.run_box();
+    wait("them all", || {
+        rig.is_waiting() && rig.blocks().len() == 4 + 201
+    });
+    assert_eq!(rig.blocks()[204].0, "echo last");
+    assert_eq!(rig.box_text(), "");
+}
+
+#[gtk::test]
+fn a_command_in_a_list_that_starts_with_a_space_leaves_no_trace() {
+    let rig = Rig::new();
+    rig.send("echo one\n echo secret\necho two");
+    wait("all three", || rig.is_waiting() && rig.blocks().len() == 3);
+    rig.tile.walk_history(true);
+    assert_eq!(rig.box_text(), "echo one\necho two");
+    rig.tile.walk_history(true);
+    assert_eq!(rig.box_text(), "echo one\necho two", "there is no other");
+    rig.run(" echo secret");
+    rig.run("HISTTIMEFORMAT= history | grep -c 'echo secret'");
+    let counted = rig.blocks().pop().expect("one").1;
+    assert_eq!(counted, "1", "bash itself has only the question");
+}
+
+#[gtk::test]
+fn a_command_that_changes_the_prompt_does_not_hold_up_its_list() {
+    let rig = Rig::new();
+    // As starship's does, which hides our marker once.
+    rig.send("PROMPT_COMMAND+=('PS1=\"star> \"')\necho two\nfalse\necho never");
+    wait("the end", || rig.said().is_some());
+    assert_eq!(rig.blocks().len(), 3);
+    assert_eq!(rig.blocks()[1].1, "two");
+    assert_eq!(rig.tile.running_command(), None);
+}
+
+#[gtk::test]
+fn enter_in_an_unfinished_command_starts_a_new_line() {
+    let rig = Rig::new();
+    let buffer = rig.tile.view.buffer();
+    let enter = |text: &str| {
+        buffer.set_text(text);
+        rig.tile.run_box();
+        wait("a new line", || rig.box_text() == format!("{text}\n"));
+        rig.said()
+    };
+    assert_eq!(enter("for i in 1 2; do"), None);
+    assert_eq!(
+        enter("echo it's"),
+        Some("A single quote (') is still open.".to_string())
+    );
+    assert_eq!(
+        enter("ls\necho $(date"),
+        Some("A round bracket is still open.".to_string())
+    );
+    assert_eq!(rig.blocks().len(), 0);
+    buffer.set_text("");
+    rig.run("echo fine");
+}
+
+#[gtk::test]
+fn what_bash_cannot_read_stays_until_enter_is_pressed_again() {
+    let rig = Rig::new();
+    let buffer = rig.tile.view.buffer();
+    buffer.set_text("echo one\nfi");
+    rig.tile.run_box();
+    wait("the reason", || rig.said().is_some());
+    let said = "Bash can't read line 2, near “fi”. Nothing was run. Enter again runs it anyway.";
+    assert_eq!(rig.said().as_deref(), Some(said));
+    assert_eq!(
+        (rig.box_text().as_str(), rig.blocks().len()),
+        ("echo one\nfi", 0)
+    );
+
+    buffer.set_text("echo )");
+    rig.tile.run_box();
+    wait("the reason", || rig.said().is_some());
+    assert!(
+        rig.said()
+            .unwrap()
+            .starts_with("Bash can't read this, near “)”.")
+    );
+    rig.tile.run_box();
+    wait("bash's own word", || {
+        rig.is_waiting() && rig.blocks().len() == 1
+    });
+    assert_eq!(rig.box_text(), "");
+    let kind = rig.with(|session| session.blocks()[0].kind);
+    assert_eq!(kind, Kind::Refused);
+}
+
+#[gtk::test]
+fn the_switch_shows_with_a_second_line_and_follows_the_setting() {
+    let rig = Rig::new();
+    let (below, buffer) = (&rig.tile.below, rig.tile.view.buffer());
+    buffer.set_text("one line");
+    assert!(!below.row.get_visible());
+    buffer.set_text("one\ntwo");
+    assert!(below.row.get_visible() && below.stop.get_visible());
+    assert!(below.stop.is_active());
+    rig.notices.borrow_mut().clear();
+    below.stop.set_active(false);
+    let command = Notice::Command("terminal.when-one-fails-next");
+    assert_eq!(*rig.notices.borrow(), [command]);
+    // The setting changes somewhere else: it follows, and asks for nothing.
+    rig.tile.shared.stop_if_one_fails.set(false);
+    rig.tile.settings_changed();
+    rig.tile.shared.stop_if_one_fails.set(true);
+    rig.tile.settings_changed();
+    assert!(below.stop.is_active());
+    assert_eq!(rig.notices.borrow().len(), 1);
+    buffer.set_text("");
+    assert!(!below.row.get_visible());
+}
+
+#[gtk::test]
+fn a_block_is_copied_whole_or_in_part() {
+    let rig = Rig::new();
+    rig.run("printf 'a\\nb\\n'");
+    rig.run("true");
+    let clipboard = rig.tile.output.clipboard();
+    rig.on_block(0, |tile| tile.copy_block(What::Both));
+    rig.clipboard_has(&clipboard, "printf 'a\\nb\\n'\na\nb");
+    rig.on_block(0, |tile| tile.copy_block(What::Output));
+    rig.clipboard_has(&clipboard, "a\nb");
+    rig.on_block(0, |tile| tile.copy_block(What::Command));
+    rig.clipboard_has(&clipboard, "printf 'a\\nb\\n'");
+    // There is nothing to copy, so what was copied stays.
+    rig.on_block(1, |tile| tile.copy_block(What::Output));
+    rig.clipboard_has(&clipboard, "printf 'a\\nb\\n'");
+    // Without a mark it's the newest command, and with one that.
+    rig.tile.copy_block(What::Both);
+    rig.clipboard_has(&clipboard, "true");
+    rig.tile.output.mark(Some(1));
+    assert!(rig.tile.has_selection());
+    rig.tile.copy();
+    rig.clipboard_has(&clipboard, "printf 'a\\nb\\n'\na\nb");
+    // A program that runs can be copied so far.
+    rig.send("echo so far; read x");
+    wait("the output", || rig.running_text() == "so far");
+    rig.on_block(2, |tile| tile.copy_block(What::Output));
+    rig.clipboard_has(&clipboard, "so far");
+}
+
+#[gtk::test]
+fn a_command_runs_again_where_it_ran() {
+    let rig = Rig::new();
+    std::fs::create_dir(rig.folder.join("src")).expect("a folder");
+    rig.run("echo again");
+    rig.on_block(0, |tile| tile.run_again());
+    wait("it to run", || rig.is_waiting() && rig.blocks().len() == 2);
+    assert_eq!(rig.blocks()[1], rig.blocks()[0]);
+    assert_eq!(rig.box_text(), "");
+    // Without a mark it's the newest command.
+    rig.run("echo newest");
+    rig.tile.run_again();
+    wait("it to run", || rig.is_waiting() && rig.blocks().len() == 4);
+    assert_eq!(rig.blocks()[3].1, "newest");
+
+    // In another folder it can mean something else.
+    rig.run("cd src");
+    rig.tile.view.buffer().set_text("half a comm");
+    rig.on_block(0, |tile| tile.run_again());
+    pass(Duration::from_millis(50));
+    assert_eq!(rig.blocks().len(), 5, "nothing ran");
+    assert_eq!(rig.box_text(), "echo again\nhalf a comm");
+    let folder = rig.folder.display();
+    let said = format!("This ran in {folder}, and you are in {folder}/src. Enter runs it here.");
+    assert_eq!(rig.said(), Some(said));
+    assert!(rig.box_focused());
+    // One that runs can't run again.
+    rig.tile.view.buffer().set_text("");
+    rig.send("read x");
+    wait("the program", || rig.output_focused());
+    rig.tile.run_again();
+    rig.type_text("\n");
+    wait("the end", || rig.is_waiting());
+    pass(Duration::from_millis(50));
+    assert_eq!(rig.blocks().len(), 6);
+}
+
+#[gtk::test]
+fn the_keys_go_from_command_to_command_and_back_to_the_end() {
+    let rig = Rig::new();
+    for command in [
+        "seq 100",
+        "(sleep 0.05; echo note) & disown",
+        "seq 100",
+        "seq 100",
+    ] {
+        rig.run(command);
+        pass(Duration::from_millis(80));
+    }
+    // The block of the job in the background is no command.
+    assert_eq!(rig.blocks().len(), 5);
+    let output = &rig.tile.output;
+    let heading_shows = |index: usize| {
+        let place = *output.stack().place(index).expect("a place");
+        let page = f64::from(output.height());
+        let top = place.top - rig.scrolled();
+        top >= 0.0 && top < page
+    };
+    assert_eq!(rig.marked(), None);
+    // Up is first the start of the newest one.
+    for index in [4, 3, 1, 0, 0] {
+        rig.tile.go(true);
+        assert_eq!(rig.marked(), Some(index));
+        assert!(heading_shows(index));
+        assert!(!output.is_following());
+    }
+    for index in [1, 3, 4] {
+        rig.tile.go(false);
+        assert_eq!(rig.marked(), Some(index));
+        assert!(heading_shows(index));
+    }
+    rig.tile.go(false);
+    assert_eq!(rig.marked(), None);
+    assert!(output.is_following(), "past the newest is its end");
+
+    // From somewhere in the middle, it's the nearest.
+    let middle = output.stack().place(3).expect("a place").rows_top + 200.0;
+    output.vadjustment().expect("one").set_value(middle);
+    rig.tile.go(true);
+    assert_eq!(rig.marked(), Some(3));
+    output.mark(None);
+    output.vadjustment().expect("one").set_value(middle);
+    rig.tile.go(false);
+    assert_eq!(rig.marked(), Some(4));
+    assert!(output.back_to_newest() && output.is_following());
+    assert!(!output.back_to_newest(), "it is there already");
+
+    // By pages, with a row that stays in sight.
+    let page = f64::from(output.height()) - output.sizes().cell_height;
+    let before = rig.scrolled();
+    rig.tile.go_by_page(true);
+    assert_eq!(rig.scrolled(), before - page);
+    rig.tile.go_by_page(false);
+    assert_eq!(rig.scrolled(), before);
+    assert!(output.is_following());
+}
+
+#[gtk::test]
+fn a_mark_and_a_selection_take_turns() {
+    let rig = Rig::new();
+    rig.run("echo one");
+    rig.click(1, rig.on_heading(0), NONE);
+    assert_eq!(rig.marked(), Some(0));
+    rig.drag(rig.on(0, 0, 0), rig.on(0, 0, 2), NONE);
+    assert_eq!(
+        (rig.marked(), rig.selected().as_deref()),
+        (None, Some("on"))
+    );
+    rig.tile.go(true);
+    assert_eq!((rig.marked(), rig.selected()), (Some(0), None));
+    // In the box, too.
+    let buffer = rig.tile.view.buffer();
+    buffer.set_text("in the box");
+    let (start, end) = buffer.bounds();
+    buffer.select_range(&start, &end);
+    assert_eq!(rig.marked(), None);
+    // A second click on the heading takes it away, and so does one elsewhere.
+    for at in [rig.on_heading(0), rig.on(0, 0, 2)] {
+        rig.click(1, rig.on_heading(0), NONE);
+        assert_eq!(rig.marked(), Some(0));
+        rig.click(1, at, NONE);
+        assert_eq!(rig.marked(), None);
+    }
+    // Running something is going on from there.
+    rig.click(1, rig.on_heading(0), NONE);
+    rig.run("echo two");
+    assert_eq!(rig.marked(), None);
+}
+
+#[gtk::test]
+fn a_folded_block_is_its_heading_and_opens_with_a_click() {
+    let rig = Rig::new();
+    rig.run("seq 30");
+    rig.run("true");
+    rig.run("seq 5");
+    let output = &rig.tile.output;
+    let rows = |index: usize| output.stack().place(index).expect("a place").rows;
+    let height = output.stack().height;
+    rig.on_block(0, |tile| tile.fold_block());
+    assert_eq!((rows(0), rows(2)), (0, 5));
+    assert!(output.stack().height < height);
+    let under = output.under(rig.on_heading(0).1).expect("a block");
+    assert!(under.folded && under.has_output);
+    // There is nothing to fold here.
+    rig.on_block(1, |tile| tile.fold_block());
+    assert!(!output.is_folded(2));
+    // A copy still has all of it.
+    rig.on_block(0, |tile| tile.copy_block(What::Output));
+    let all: Vec<String> = (1..=30).map(|n| n.to_string()).collect();
+    rig.clipboard_has(&output.clipboard(), &all.join("\n"));
+    // A selection is what shows.
+    pass(Duration::from_millis(50));
+    rig.drag(rig.on_heading(0), rig.on(2, 0, 1), NONE);
+    assert_eq!(rig.selected().as_deref(), Some("seq 30\ntrue\nseq 5\n1"));
+
+    rig.notices.borrow_mut().clear();
+    rig.click(1, rig.on_heading(0), NONE);
+    assert!(
+        rig.notices
+            .borrow()
+            .contains(&Notice::Command("block.fold"))
+    );
+    rig.tile.fold_all(true);
+    assert_eq!((rows(0), rows(1), rows(2)), (0, 0, 0));
+    rig.run("seq 3");
+    assert_eq!(rows(3), 3, "a new one is open");
+    rig.tile.fold_all(false);
+    assert_eq!((rows(0), rows(2)), (30, 5));
+    // One that runs stays open.
+    rig.send("echo asking; read x");
+    wait("the program", || rig.running_text() == "asking");
+    rig.tile.fold_block();
+    rig.tile.fold_all(true);
+    pass(Duration::from_millis(50));
+    assert_eq!((rows(0), rows(4)), (0, 2));
+}
+
+#[gtk::test]
+fn folding_a_long_block_from_inside_shows_its_heading() {
+    let rig = Rig::new();
+    rig.run("echo before");
+    rig.run("seq 300");
+    for n in 0..30 {
+        rig.run(&format!("echo {n}; echo; echo"));
+    }
+    let output = &rig.tile.output;
+    let inside = output.stack().place(1).expect("a place").rows_top + 2000.0;
+    output.vadjustment().expect("one").set_value(inside);
+    rig.on_block(1, |tile| tile.fold_block());
+    let top = output.stack().place(1).expect("a place").top - rig.scrolled();
+    assert!((0.0..=output.sizes().pad).contains(&top), "{top}");
+    assert!(!output.is_following());
+}
+
+#[gtk::test]
+fn the_buttons_are_there_for_the_block_under_the_pointer() {
+    let rig = Rig::new();
+    rig.run("seq 3");
+    rig.run("true");
+    let tools = &rig.tile.tools;
+    let shown = || {
+        let all = [&tools.copy, &tools.again, &tools.fold];
+        let names = all.iter().filter(|_| tools.frame.get_visible());
+        names
+            .filter(|button| button.get_visible())
+            .map(|button| button.tooltip_text().expect("a name").to_string())
+            .collect::<Vec<_>>()
+    };
+    let at = |index: usize| {
+        let (_, y) = rig.on_heading(index);
+        rig.tile.tools_for(Some(y));
+        // In the middle of the heading, wherever they were before.
+        let row = tools.frame.first_child().expect("the buttons");
+        let height = row.measure(gtk::Orientation::Vertical, -1).1;
+        assert!(height > 0);
+        if tools.frame.get_visible() {
+            let middle = f64::from(tools.frame.margin_top()) + f64::from(height) / 2.0;
+            let heading = rig.tile.output.under(y).expect("a block").top
+                + rig.tile.output.sizes().header / 2.0;
+            assert!((middle - heading).abs() <= 1.0, "{middle}, {heading}");
+        }
+    };
+    assert!(shown().is_empty());
+    at(0);
+    assert_eq!(
+        shown(),
+        ["Copy Command and Output", "Run Again", "Fold Output"]
+    );
+    at(1);
+    assert_eq!(shown(), ["Copy Command and Output", "Run Again"]);
+    rig.tile.tools_for(None);
+    assert!(shown().is_empty());
+    at(1);
+
+    // A click asks for the command, about that block.
+    at(0);
+    rig.notices.borrow_mut().clear();
+    let meant = Rc::new(Cell::new(None));
+    let (weak, heard) = (Rc::downgrade(&rig.tile), meant.clone());
+    rig.tile.connect_notice(move |notice| {
+        if notice == Notice::Command("block.fold") {
+            let tile = weak.upgrade().expect("still there");
+            heard.set(tile.acting_on.get());
+            tile.fold_block();
+        }
+    });
+    tools.fold.emit_clicked();
+    let first = rig.with(|session| session.blocks()[0].id);
+    assert_eq!(meant.get(), Some(first));
+    assert_eq!(rig.tile.acting_on.get(), None);
+    assert_eq!(shown()[2], "Unfold Output", "it goes by what is there now");
+
+    // While something is being selected they are in the way.
+    rig.tile.pointer_pressed(1, 1, rig.on_heading(1), NONE);
+    at(1);
+    assert!(shown().is_empty());
+    rig.tile.pointer_released(rig.on_heading(1), NONE);
+    // A running program can be copied, and no more.
+    rig.send("echo so far; read x");
+    wait("the output", || rig.running_text() == "so far");
+    at(2);
+    assert_eq!(shown(), ["Copy Command and Output"]);
+}
+
+#[gtk::test]
+fn the_newest_can_be_at_the_top() {
+    let rig = Rig::new();
+    rig.run("echo old");
+    rig.tile.shared.newest_on_top.set(true);
+    rig.tile.settings_changed();
+    let output = &rig.tile.output;
+    let top = |index: usize| output.stack().place(index).expect("a place").top;
+    rig.run("echo newer");
+    assert!(top(1) < top(0));
+    assert_eq!(rig.scrolled(), 0.0);
+
+    // As it prints, its last lines stay in sight.
+    rig.send("seq 300; read x");
+    wait("the output", || rig.running_text().ends_with("300"));
+    pass(Duration::from_millis(50));
+    let page = f64::from(output.height());
+    let end = output.stack().place(2).expect("a place").bottom;
+    assert!(output.is_following());
+    assert_eq!(rig.scrolled(), end + output.sizes().pad - page);
+    // What is being read stays put while something new comes on top.
+    output.vadjustment().expect("one").set_value(top(0) - 50.0);
+    assert!(!output.is_following());
+    let at = top(0) - rig.scrolled();
+    rig.with(|session| session.type_keys(b"\n".to_vec(), ""));
+    wait("the end", || rig.is_waiting());
+    rig.tile.run_list(vec!["seq 50".to_string()]);
+    wait("the next", || rig.is_waiting() && rig.blocks().len() == 4);
+    pass(Duration::from_millis(50));
+    assert_eq!(top(0) - rig.scrolled(), at);
+    rig.run("true");
+    assert_eq!(
+        rig.scrolled(),
+        0.0,
+        "the newest is short, so all of it shows"
+    );
+
+    // A selection and the keys go by what is on the screen.
+    rig.run("echo x; echo y");
+    rig.drag(rig.on(5, 1, 0), rig.on(3, 1, 1), NONE);
+    assert_eq!(rig.selected().as_deref(), Some("y\ntrue\nseq 50\n1\n2"));
+    for index in [5, 4, 3] {
+        assert_ne!(rig.marked(), Some(index));
+        rig.tile.go(index == 5);
+        assert_eq!(rig.marked(), Some(index), "down is older here");
+    }
+    rig.tile.go(true);
+    rig.tile.go(true);
+    rig.tile.go(true);
+    assert_eq!((rig.marked(), rig.scrolled()), (None, 0.0));
+    // And back.
+    rig.tile.shared.newest_on_top.set(false);
+    rig.tile.settings_changed();
+    assert!(top(4) < top(5) && output.is_following());
+}
+
 const NONE: gdk::ModifierType = gdk::ModifierType::empty();
 const SHIFT: gdk::ModifierType = gdk::ModifierType::SHIFT_MASK;
 
@@ -832,6 +1544,19 @@ fn a_terminal_has_one_selection() {
     buffer.select_range(&start, &end);
     assert_eq!(rig.selected(), None);
     assert!(rig.tile.has_selection());
+    // Or one marked block, which is what gets copied then.
+    for mark in [
+        |rig: &Rig| rig.tile.go(true),
+        |rig: &Rig| {
+            rig.click(1, rig.on_heading(0), NONE);
+        },
+    ] {
+        let (start, end) = buffer.bounds();
+        buffer.select_range(&start, &end);
+        assert_eq!(rig.marked(), None);
+        mark(&rig);
+        assert_eq!((rig.marked(), buffer.has_selection()), (Some(0), false));
+    }
 }
 
 #[gtk::test]

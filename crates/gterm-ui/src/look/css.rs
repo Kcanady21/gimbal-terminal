@@ -183,8 +183,22 @@ window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimb
 .gl-terminal-output, .gl-terminal-prompt {{ {mono_prefix}font-size: {editor_size}px; }}
 .gl-terminal-prompt {{ color: {OUTLINE}; margin-right: {gs}px; }}
 .gl-terminal-command, .gl-terminal-note {{ padding: {gs}px; border-bottom: {thin}px solid {OUTLINE}; }}
+.gl-block-tools {{ background-color: {BG}; border: {hair}px solid {RULE}; border-radius: {ri}px; }}
+.gl-block-tool {{ all: unset; padding: {hair}px {gs2}px; color: {FG}; -gtk-icon-size: {tsmall}px; }}
+.gl-block-tool:hover {{ background-color: {HOVER_STRONG}; }}
+.gl-block-tool:active {{ background-color: {ACTIVE}; }}
+.gl-block-tool:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
+.gl-terminal-below {{ margin-top: {gs}px; }}
+.gl-terminal-said {{ color: {FG}; font-size: {tsmall}px; }}
+.gl-terminal-back {{ all: unset; padding: {hair}px {gs}px; margin-left: {gs}px; border: {hair}px solid {OUTLINE}; border-radius: {ri}px; color: {FG}; font-size: {tsmall}px; }}
+.gl-terminal-back:hover {{ background-color: {HOVER_STRONG}; }}
+.gl-terminal-back:active {{ background-color: {ACTIVE}; }}
+.gl-terminal-back:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
+.gl-terminal-stop {{ color: alpha({FG}, 0.75); font-size: {tsmall}px; margin-left: {gm}px; }}
 window.gimbal-look .gl-terminal.gl-reading-gray {{ background-color: {READING_GRAY_BG}; }}
 window.gimbal-look .gl-terminal.gl-reading-paper {{ background-color: {READING_PAPER_BG}; }}
+.gl-reading-gray .gl-terminal-said, .gl-reading-gray .gl-terminal-note, .gl-reading-gray .gl-terminal-stop, .gl-reading-gray .gl-terminal-back {{ color: {READING_GRAY_FG}; }}
+.gl-reading-paper .gl-terminal-said, .gl-reading-paper .gl-terminal-note, .gl-reading-paper .gl-terminal-stop, .gl-reading-paper .gl-terminal-back {{ color: {READING_PAPER_FG}; }}
 /* Reading colours own the terminal's whole surface: the fixed background is
    the point, so it stays opaque whatever the window opacity is. */
 window.gimbal-look .gl-editor.gl-reading-gray, window.gimbal-look .gl-editor.gl-reading-gray > text, window.gimbal-look .gl-editor.gl-reading-gray > border.left, window.gimbal-look .gl-editor.gl-reading-gray > border.right, window.gimbal-look .gl-editor.gl-reading-gray > border.left > gutter, window.gimbal-look .gl-editor.gl-reading-gray > border.right > gutter, window.gimbal-look .gl-editor-scroll.gl-reading-gray, window.gimbal-look .gl-editor-scroll.gl-reading-gray > viewport {{ background-color: {READING_GRAY_BG}; }}
@@ -370,13 +384,15 @@ mod tests {
     #[test]
     fn spec_rules() {
         let plain = css(1.0, None, PLAIN);
-        // The reading colours are the one exception: their fixed base
-        // colours live in tokens and the class names legitimately say "gray".
+        // The reading colours are the one exception: their fixed colours live
+        // in tokens and the class names legitimately say "gray".
         let theme_only = plain
             .replace("gl-reading-gray", "")
             .replace("gl-reading-paper", "")
             .replace(READING_GRAY_BG, "")
-            .replace(READING_PAPER_BG, "");
+            .replace(READING_GRAY_FG, "")
+            .replace(READING_PAPER_BG, "")
+            .replace(READING_PAPER_FG, "");
         for bad in [
             "#", "rgb(", "hsl(", "red", "white", "black", "gray", "green",
         ] {
