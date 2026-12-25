@@ -11,7 +11,7 @@ use std::rc::{Rc, Weak};
 
 use gtk::prelude::*;
 
-use crate::header::tab_content;
+use crate::header::{mark_dot, tab_content};
 use crate::look::{
     motion,
     tokens::{GAP_S, LINE_THIN, scaled, tile_bar_height},
@@ -19,6 +19,7 @@ use crate::look::{
 use crate::window::TerminalWindow;
 use geometry::{Board, Metrics, Rect, stuck_geometry};
 use gterm_core::command::{Caller, Invocation};
+use gterm_core::news::Mark;
 use gterm_core::workspace::{GroupId, SplitLayout, TabId};
 use input::Drag;
 
@@ -26,6 +27,8 @@ use input::Drag;
 pub struct TileInfo {
     pub id: TabId,
     pub title: String,
+    /// What happened in it since somebody last looked.
+    pub mark: Option<Mark>,
     pub tooltip: String,
     pub body: gtk::Widget,
 }
@@ -310,6 +313,7 @@ impl SplitView {
         bar.set_tooltip_text(Some(&info.tooltip));
         bar.update_property(&[gtk::accessible::Property::Label(info.title.as_str())]);
         bar.set_center_widget(Some(&tab_content(&info.title, 48)));
+        bar.set_start_widget(info.mark.map(mark_dot).as_ref());
         let close = gtk::Button::new();
         close.set_focus_on_click(false);
         close.add_css_class("gl-tile-close");
@@ -782,8 +786,15 @@ impl SplitView {
         self.queue_scroll(id);
     }
 
+    #[cfg(test)]
+    pub fn bar(&self, id: TabId) -> gtk::CenterBox {
+        let tiles = self.tiles.borrow();
+        let tile = tiles.iter().find(|tile| tile.id == id);
+        tile.expect("a pane").bar.clone()
+    }
+
     /// One pane has a new name. Its bar changes in place.
-    pub fn set_title(&self, id: TabId, title: &str, tooltip: &str) {
+    pub fn set_title(&self, id: TabId, title: &str, tooltip: &str, mark: Option<Mark>) {
         let tiles = self.tiles.borrow();
         let Some(tile) = tiles.iter().find(|tile| tile.id == id) else {
             return;
@@ -796,6 +807,7 @@ impl SplitView {
         tile.bar
             .update_property(&[gtk::accessible::Property::Label(title)]);
         tile.bar.set_center_widget(Some(&tab_content(title, 48)));
+        tile.bar.set_start_widget(mark.map(mark_dot).as_ref());
     }
 
     fn queue_scroll(self: &Rc<Self>, id: TabId) {

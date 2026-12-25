@@ -13,10 +13,13 @@ mod command_box;
 mod completion;
 mod editor;
 mod finder;
+pub mod found;
 mod input;
+pub mod links;
+mod news;
 mod output;
 mod pointer;
-mod rows;
+mod restart;
 mod stack;
 #[cfg(test)]
 pub mod tests;
@@ -38,13 +41,16 @@ use gtk::{gdk, gio, glib};
 use sourceview5::prelude::*;
 
 use gterm_core::config::{Config, ON};
-use gterm_core::history::{History, Walk};
+use gterm_core::history::{Earlier, History, Walk};
 use gterm_core::lists::{Ended, Lists};
+use gterm_core::news::Mark;
 use gterm_core::snippets::{self, Snippet};
+use gterm_core::tabs::OpenTab;
 use gterm_engine::blocks::{Event, Kind};
 use gterm_engine::keys::{Action, Keys};
 use gterm_engine::pty::FromShell;
 use gterm_engine::session::{Options, Session};
+use gterm_engine::vt::Call;
 
 use crate::help::Help;
 use crate::look::Look;
@@ -53,10 +59,13 @@ use completion::Completion;
 use editor::Editor;
 use finder::Finder;
 use input::Stroke;
+use links::Links;
 use output::Output;
 pub use output::blocks::What;
 use pointer::Pointer;
+use restart::Restart;
 use tools::Tools;
+pub use tools::short;
 use typing::Explanation;
 
 /// What a terminal sends for Ctrl+C. The program that gets it ends, or does
@@ -108,6 +117,12 @@ pub enum Notice {
     Menu(i32, i32),
     /// A button in the tile stands for this command.
     Command(&'static str),
+    /// More commands wait in it.
+    Waits,
+    /// What was sent at once is over.
+    Ended,
+    /// The program that runs asks for the person.
+    Called,
     /// The shell has ended, and there is nothing to keep the tile for.
     Over,
 }
@@ -131,6 +146,9 @@ pub struct Shared {
     snippets_file: Option<PathBuf>,
     /// Those who show the snippets, until they say that they don't any more.
     on_snippets: RefCell<Vec<Box<dyn Fn() -> bool>>>,
+    /// What a test would have opened.
+    #[cfg(test)]
+    pub opened: RefCell<Vec<links::Leads>>,
 }
 
 impl Shared {
@@ -152,6 +170,8 @@ impl Shared {
             snippets: RefCell::default(),
             snippets_file,
             on_snippets: RefCell::default(),
+            #[cfg(test)]
+            opened: RefCell::default(),
         });
         shared.read_snippets();
         shared.take(config);
@@ -224,19 +244,21 @@ impl Shared {
 }
 
 /// What runs in a terminal from the start.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Start {
-    pub folder: PathBuf,
+    /// Its folder, and what hadn't ended there when the app did.
+    pub tab: OpenTab,
     /// None for a shell.
     pub program: Option<Program>,
 }
 
 impl Start {
     pub fn shell(folder: &Path) -> Self {
-        Self {
+        let tab = OpenTab {
             folder: folder.to_path_buf(),
-            program: None,
-        }
+            ..OpenTab::default()
+        };
+        Self { tab, program: None }
     }
 }
 
@@ -280,11 +302,19 @@ pub struct TerminalTile {
     /// The block a button or a menu is about, while its command runs.
     acting_on: Cell<Option<u64>>,
     pointer: Pointer,
+    links: Links,
+    /// Counts the places that were to be shown, so that only the last one is.
+    showing: Cell<u64>,
+    /// The blocks that were folded, and are open to show something in them.
+    opened_for: RefCell<Vec<u64>>,
     shared: Rc<Shared>,
     look: Rc<Look>,
     start: Start,
+    restart: Restart,
     /// The texts that were run in this terminal.
     own_commands: RefCell<Vec<Arc<str>>>,
+    /// The texts that haven't ended yet, each with the number of its list.
+    texts: RefCell<Vec<(u64, Earlier)>>,
     /// For how many more frames the box is watched after a change.
     box_frames: Cell<u32>,
     /// Going back through them, until a command runs.
@@ -296,6 +326,15 @@ pub struct TerminalTile {
     lists: RefCell<Lists>,
     /// How the last one ended, until bash is back at its prompt.
     ended: Cell<Option<Ended>>,
+    /// Since when the commands run that were sent at once, and how many have so far.
+    run: Cell<Option<(Instant, usize)>>,
+    /// Those that are over, until the window has heard of it.
+    over_now: RefCell<Option<news::Over>>,
+    /// What the running program asked for last, and whether it was heard just now.
+    call: RefCell<Option<Call>>,
+    heard_call: Cell<bool>,
+    /// What happened since somebody last looked.
+    news: Cell<Option<Mark>>,
     /// Ctrl+C was the last key it got.
     stopped: Cell<bool>,
     /// Keys that came between two commands of a list, and whether each was
@@ -418,7 +457,7 @@ impl TerminalTile {
         command.set_visible(!only_program);
         output.set_focusable(only_program);
 
-        let folder = &start.folder;
+        let folder = &start.tab.folder;
         let names = start.program.as_ref().map_or_else(
             || (title_for(folder), folder.display().to_string()),
             |program| {
@@ -448,10 +487,15 @@ impl TerminalTile {
             tools,
             acting_on: Cell::default(),
             pointer: Pointer::default(),
+            links: Links::default(),
+            showing: Cell::default(),
+            opened_for: RefCell::default(),
             shared: shared.clone(),
             look,
             start,
+            restart: Restart::default(),
             own_commands: RefCell::default(),
+            texts: RefCell::default(),
             box_frames: Cell::default(),
             walk: RefCell::default(),
             session: RefCell::default(),
@@ -459,6 +503,11 @@ impl TerminalTile {
             environment,
             lists: RefCell::default(),
             ended: Cell::default(),
+            run: Cell::default(),
+            over_now: RefCell::default(),
+            call: RefCell::default(),
+            heard_call: Cell::default(),
+            news: Cell::default(),
             stopped: Cell::default(),
             early: RefCell::default(),
             given_away: Cell::default(),
@@ -605,6 +654,11 @@ impl TerminalTile {
             || self.view.buffer().has_selection()
     }
 
+    /// What is selected in the output.
+    pub fn selected_text(&self) -> Option<String> {
+        self.output.selected_text()
+    }
+
     /// The folder it is in, or the command that runs.
     pub fn title(&self) -> String {
         self.names.borrow().0.clone()
@@ -618,7 +672,7 @@ impl TerminalTile {
     pub fn current_folder(&self) -> PathBuf {
         self.session()
             .map(|session| session.borrow().folder().to_path_buf())
-            .unwrap_or_else(|| self.start.folder.clone())
+            .unwrap_or_else(|| self.start.tab.folder.clone())
     }
 
     /// What is running, if anything is.
@@ -769,9 +823,12 @@ impl TerminalTile {
             }
             return;
         }
+        let Some(folder) = self.start_folder() else {
+            return;
+        };
         let program = self.start.program.as_ref();
         let options = Options {
-            folder: self.start.folder.clone(),
+            folder: folder.clone(),
             program: program.map(|program| program.arguments.clone()),
             size,
             colors: self.look.terminal_inks().colors(),
@@ -791,7 +848,7 @@ impl TerminalTile {
                     session.shell(),
                     size.cols,
                     size.rows,
-                    self.start.folder.display()
+                    folder.display()
                 );
                 let running = session.running().map(|block| block.id);
                 let session = Rc::new(RefCell::new(session));
@@ -928,6 +985,7 @@ impl TerminalTile {
                         self.prompt_shows();
                     }
                 }
+                Event::Called(call) => self.called(call),
                 Event::TypedAhead(text) => {
                     self.view.buffer().insert_at_cursor(&text);
                     self.run_next();
@@ -1319,9 +1377,25 @@ impl TerminalTile {
             .is_some_and(|session| session.borrow().is_waiting())
     }
 
+    /// Ctrl+C.
+    pub fn stop(self: &Rc<Self>) {
+        self.interrupt();
+    }
+
     pub fn run(self: &Rc<Self>, command: &str) {
         self.view.buffer().set_text(command);
         self.run_box();
+    }
+
+    /// A point on a character: the left part of its cell.
+    pub fn point_on(&self, block: usize, row: usize, column: usize) -> (f64, f64) {
+        let sizes = self.output.sizes();
+        let place = *self.output.stack().place(block).expect("a place");
+        let scrolled = self.output.vadjustment().expect("one").value();
+        (
+            sizes.pad + (column as f64 + 0.25) * sizes.cell_width,
+            place.rows_top + (row as f64 + 0.5) * sizes.cell_height - scrolled,
+        )
     }
 
     /// The shell's process, which is also its session.

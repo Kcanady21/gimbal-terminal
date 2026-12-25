@@ -7,6 +7,8 @@
 use super::*;
 use gterm_engine::blocks::Kind;
 
+mod links;
+mod restart;
 mod typing;
 
 /// A tile in a window of its own, on the test's private display.
@@ -184,13 +186,7 @@ impl Rig {
 
     /// A point on a character: the left part of its cell.
     fn on(&self, block: usize, row: usize, column: usize) -> (f64, f64) {
-        let sizes = self.tile.output.sizes();
-        let place = *self.tile.output.stack().place(block).expect("a place");
-        let scrolled = self.tile.output.vadjustment().expect("one").value();
-        (
-            sizes.pad + (column as f64 + 0.25) * sizes.cell_width,
-            place.rows_top + (row as f64 + 0.5) * sizes.cell_height - scrolled,
-        )
+        self.tile.point_on(block, row, column)
     }
 
     /// A point on a character of a full-screen program.
@@ -576,11 +572,12 @@ fn the_title_is_the_command_while_one_runs() {
     let folder = rig.tile.title();
     rig.notices.borrow_mut().clear();
     rig.run("true");
-    assert!(rig.notices.borrow().is_empty(), "a quick one never shows");
+    let titled = || rig.notices.borrow().contains(&Notice::Titled);
+    assert!(!titled(), "a quick one never shows");
     rig.send("sleep 1000\necho never");
     wait("the title", || rig.tile.title() == "sleep 1000");
     assert!(rig.tile.tooltip().starts_with("sleep 1000\n/"));
-    assert_eq!(rig.notices.borrow()[0], Notice::Titled);
+    assert!(titled());
     rig.press(gdk::Key::c, gdk::ModifierType::CONTROL_MASK);
     wait("the folder again", || rig.tile.title() == folder);
 }
@@ -682,11 +679,11 @@ struct Ran {
 fn program(rig: &Rig, words: &[&str]) -> Ran {
     let exit = Rc::new(Cell::new(None));
     let tile = rig.another(Start {
-        folder: rig.folder.clone(),
         program: Some(Program {
             arguments: words.iter().map(OsString::from).collect(),
             exit: exit.clone(),
         }),
+        ..Start::shell(&rig.folder)
     });
     let over = Rc::new(Cell::new(false));
     let heard = over.clone();
@@ -1421,7 +1418,7 @@ fn the_newest_can_be_at_the_top() {
     let at = top(0) - rig.scrolled();
     rig.with(|session| session.type_keys(b"\n".to_vec(), ""));
     wait("the end", || rig.is_waiting());
-    rig.tile.run_list(vec!["seq 50".to_string()]);
+    rig.tile.run_list(vec!["seq 50".to_string()], None);
     wait("the next", || rig.is_waiting() && rig.blocks().len() == 4);
     pass(Duration::from_millis(50));
     assert_eq!(top(0) - rig.scrolled(), at);

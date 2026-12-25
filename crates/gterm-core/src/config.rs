@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use toml_edit::{DocumentMut, Item};
 
@@ -63,6 +64,12 @@ pub const ON: &str = "on";
 pub const OFF: &str = "off";
 pub const ON_OFF: &[&str] = &[ON, OFF];
 
+/// How long a command runs before its end is worth a notification.
+pub const NOTIFY_10_S: &str = "10s";
+pub const NOTIFY_1_MIN: &str = "1min";
+pub const NOTIFY_NEVER: &str = "never";
+pub const NOTIFY_AFTER: &[&str] = &[NOTIFY_10_S, NOTIFY_1_MIN, NOTIFY_NEVER];
+
 /// Where the newest block is in the list.
 pub const NEWEST_BOTTOM: &str = "bottom";
 pub const NEWEST_TOP: &str = "top";
@@ -85,6 +92,8 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("tab.close", &["<Control><Shift>w"]),
     ("tab.next", &["<Control>Page_Down"]),
     ("tab.previous", &["<Control>Page_Up"]),
+    ("find.open", &["<Control><Shift>f"]),
+    ("find.open-from-box", &["<Control>f"]),
     ("terminal.copy", &["<Control><Shift>c", "<Control>Insert"]),
     ("terminal.paste", &["<Control><Shift>v", "<Shift>Insert"]),
     ("terminal.previous-command", &["<Control>Up"]),
@@ -174,6 +183,12 @@ pub struct Config {
     pub suggestions: String,
     /// `on` or `off`: say what the command being written does.
     pub explanations: String,
+    /// `10s`, `1min` or `never`: tell when a command that took so long has ended.
+    pub notify_after: String,
+    /// `on` or `off`: a program can ask for the person.
+    pub program_calls: String,
+    /// `on` or `off`: the next start opens what is open now.
+    pub bring_back_tabs: String,
 }
 
 impl Default for Config {
@@ -193,6 +208,9 @@ impl Default for Config {
             newest_block: NEWEST_BOTTOM.to_string(),
             suggestions: ON.to_string(),
             explanations: ON.to_string(),
+            notify_after: NOTIFY_10_S.to_string(),
+            program_calls: ON.to_string(),
+            bring_back_tabs: ON.to_string(),
         }
     }
 }
@@ -200,6 +218,15 @@ impl Default for Config {
 impl Config {
     pub fn stops_if_one_fails(&self) -> bool {
         self.when_one_fails == FAILS_STOP
+    }
+
+    /// None is never.
+    pub fn notifies_after(&self) -> Option<Duration> {
+        match self.notify_after.as_str() {
+            NOTIFY_NEVER => None,
+            NOTIFY_1_MIN => Some(Duration::from_secs(60)),
+            _ => Some(Duration::from_secs(10)),
+        }
     }
 
     pub fn newest_on_top(&self) -> bool {
@@ -351,6 +378,16 @@ pub fn parse(text: &str) -> Loaded {
             }
             "explanations" => {
                 loaded.config.explanations = one_of(key, item, ON_OFF, ON, &mut loaded.warnings);
+            }
+            "notify_after" => {
+                loaded.config.notify_after =
+                    one_of(key, item, NOTIFY_AFTER, NOTIFY_10_S, &mut loaded.warnings);
+            }
+            "program_calls" => {
+                loaded.config.program_calls = one_of(key, item, ON_OFF, ON, &mut loaded.warnings);
+            }
+            "bring_back_tabs" => {
+                loaded.config.bring_back_tabs = one_of(key, item, ON_OFF, ON, &mut loaded.warnings);
             }
             "when_one_fails" => {
                 loaded.config.when_one_fails =

@@ -123,36 +123,40 @@ impl Here {
 
     /// The words from the command that is meant: `apt` in `sudo -u me apt install`.
     pub fn subject(&self) -> &[Word] {
-        let mut rest = &self.words[..];
-        while let Some((name, carried)) = rest.split_first()
-            && let Some((_, with_word)) =
-                CARRIERS.iter().find(|(carrier, _)| *carrier == name.plain)
-        {
-            let mut at = 0;
-            // What `timeout` is given first is how long.
-            let mut own = usize::from(name.plain == "timeout");
-            while let Some(word) = carried.get(at) {
-                let word = &word.plain;
-                if with_word.contains(&word.as_str()) {
-                    at += 2;
-                } else if word.starts_with('-') || is_assignment(word) {
-                    at += 1;
-                } else if own > 0 {
-                    own -= 1;
-                    at += 1;
-                } else {
-                    break;
-                }
-            }
-            match carried.get(at..) {
-                Some(next) if next.first().is_some_and(|word| !word.plain.is_empty()) => {
-                    rest = next;
-                }
-                _ => break,
+        subject(&self.words)
+    }
+}
+
+/// The words from the command that these are really about.
+fn subject(words: &[Word]) -> &[Word] {
+    let mut rest = words;
+    while let Some((name, carried)) = rest.split_first()
+        && let Some((_, with_word)) = CARRIERS.iter().find(|(carrier, _)| *carrier == name.plain)
+    {
+        let mut at = 0;
+        // What `timeout` is given first is how long.
+        let mut own = usize::from(name.plain == "timeout");
+        while let Some(word) = carried.get(at) {
+            let word = &word.plain;
+            if with_word.contains(&word.as_str()) {
+                at += 2;
+            } else if word.starts_with('-') || is_assignment(word) {
+                at += 1;
+            } else if own > 0 {
+                own -= 1;
+                at += 1;
+            } else {
+                break;
             }
         }
-        rest
+        match carried.get(at..) {
+            Some(next) if next.first().is_some_and(|word| !word.plain.is_empty()) => {
+                rest = next;
+            }
+            _ => break,
+        }
     }
+    rest
 }
 
 /// `NAME=…`, which isn't a command yet.
@@ -234,6 +238,8 @@ struct Reader<'a> {
     text: &'a str,
     at: usize,
     levels: Vec<Commands>,
+    /// The commands that have ended, but for those inside a word.
+    ended: Vec<Vec<Word>>,
     /// Lines to skip when this one ends, up to each of these.
     documents: Vec<String>,
 }
@@ -257,6 +263,7 @@ pub fn here(text: &str, cursor: usize) -> Option<Here> {
         at: 0,
         levels: vec![Commands::new(Level::Text)],
         documents: Vec::new(),
+        ended: Vec::new(),
     };
     let stop = loop {
         match reader.step() {
@@ -266,6 +273,35 @@ pub fn here(text: &str, cursor: usize) -> Option<Here> {
         }
     };
     reader.finish(stop)
+}
+
+/// These take no time of their own, or only begin something longer.
+const NOT_IT: &[&str] = &[
+    ".", ":", "[", "[[", "alias", "case", "cd", "clear", "declare", "echo", "eval", "exit",
+    "export", "false", "for", "function", "local", "popd", "printf", "pushd", "read", "select",
+    "set", "shopt", "source", "test", "trap", "true", "type", "ulimit", "umask", "unalias",
+    "unset", "wait",
+];
+
+/// The words of the command that a text is about, for a person: `cargo build` in
+/// `cd src && time cargo build | tee log`. Empty if there is none.
+pub fn main_command(text: &str) -> Vec<String> {
+    let mut reader = Reader {
+        text,
+        at: 0,
+        levels: vec![Commands::new(Level::Text)],
+        documents: Vec::new(),
+        ended: Vec::new(),
+    };
+    while let Ok(true) = reader.step() {}
+    reader.end_command();
+    let all = reader.ended.iter().map(|words| subject(words));
+    let found = all.into_iter().find(|words| {
+        let name = words.first().map(|word| word.plain.as_str());
+        name.is_some_and(|name| !name.is_empty() && !NOT_IT.contains(&name))
+    });
+    let words = found.unwrap_or_default().iter();
+    words.map(|word| word.plain.clone()).collect()
 }
 
 /// Where the command ends that the cursor is in, for putting another in its
@@ -608,6 +644,7 @@ impl Reader<'_> {
         match self.level().level {
             Level::Round => {
                 let is_list = self.level().is_list;
+                self.end_command();
                 self.levels.pop();
                 if !is_list {
                     self.end_command();
@@ -651,8 +688,16 @@ impl Reader<'_> {
     fn end_command(&mut self) {
         self.end_word();
         let level = self.level();
-        level.words.clear();
+        let words = std::mem::take(&mut level.words);
         level.after = After::Nothing;
+        let in_a_word = [Level::Substitution, Level::Backtick];
+        let is_inside = self
+            .levels
+            .iter()
+            .any(|commands| in_a_word.contains(&commands.level) || commands.is_list);
+        if !words.is_empty() && !is_inside {
+            self.ended.push(words);
+        }
     }
 
     /// The lines of here-documents, which begin on the next line.
@@ -986,6 +1031,29 @@ mod tests {
         assert_eq!(meant("timeout -k 5 10 tar x"), "tar x");
         assert_eq!(meant("sudo nice -n 5 tar x"), "tar x");
         assert_eq!(meant("ls sudo tar"), "ls sudo tar");
+    }
+
+    #[test]
+    fn a_longer_text_is_about_the_command_that_takes_its_time() {
+        for (text, expected) in [
+            ("cargo build --release", "cargo build --release"),
+            ("cd src && time cargo build | tee log", "cargo build"),
+            ("sudo -u me apt install x", "apt install x"),
+            ("FOO=1 make -j8 >log 2>&1", "make -j8"),
+            ("for i in 1 2; do\n  sleep $i\ndone", "sleep $i"),
+            ("if [ -f x ]; then ./build.sh; fi", "./build.sh"),
+            ("(cd x; npm run dev)", "npm run dev"),
+            ("x=$(curl -s a) && wget b", "wget b"),
+            ("a=(one two); ls", "ls"),
+            ("cat <<EOF\nrm -r x\nEOF\nmake", "cat"),
+            ("echo a; echo b", ""),
+            ("# nothing", ""),
+            ("", ""),
+            ("sleep 5 # a while", "sleep 5"),
+            ("while read x; do curl $x; done <list", "curl $x"),
+        ] {
+            assert_eq!(main_command(text).join(" "), expected, "{text:?}");
+        }
     }
 
     #[test]

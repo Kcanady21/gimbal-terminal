@@ -3,12 +3,13 @@
 //! or in a search field. Whoever has the keyboard moves the choice.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk::{gio, glib, pango};
 
-/// What a row shows: a text, and beside it or under it a second one.
+/// What a row shows: a text, and beside it, under it or over it a second one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Row {
     pub text: String,
@@ -18,6 +19,8 @@ pub struct Row {
     pub about_is_code: bool,
     /// At the right end.
     pub side: String,
+    /// This part of the text stands out, in bytes.
+    pub strong: Option<Range<usize>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,6 +29,8 @@ pub enum Shape {
     Beside,
     /// The second one under the first.
     Under,
+    /// The second one over the first, as the heading of the rows that follow.
+    Over,
 }
 
 type OnPicked = Box<dyn Fn(u32)>;
@@ -101,18 +106,21 @@ impl Rows {
             row.line.add_controller(click);
             item.set_child(Some(&row.line));
         });
-        factory.connect_bind(|_, item| {
+        factory.connect_bind(move |_, item| {
             let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
                 return;
             };
             if let Some(row) = item.item().and_downcast::<glib::BoxedAnyObject>()
-                && let Some(cells) = item.child().and_then(|line| Cells::of(&line))
+                && let Some(cells) = item.child().and_then(|line| Cells::of(&line, shape))
             {
                 cells.show(&row.borrow::<Row>());
             }
         });
         let list = gtk::ListView::new(Some(selection.clone()), Some(factory));
         list.add_css_class("gl-choice-list");
+        if shape == Shape::Over {
+            list.add_css_class("gl-with-headings");
+        }
         list.set_can_focus(false);
         let scroller = gtk::ScrolledWindow::new();
         scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
@@ -160,6 +168,15 @@ impl Rows {
         self.choose(chosen);
     }
 
+    /// More of them, behind those that are there. The first ones are chosen from.
+    pub fn add(&self, rows: Vec<Row>) {
+        self.given.all.borrow_mut().extend(rows);
+        match self.chosen() {
+            Some(at) => self.given.up_to(at),
+            None => self.choose(0),
+        }
+    }
+
     pub fn len(&self) -> u32 {
         self.given.all.borrow().len() as u32
     }
@@ -169,7 +186,7 @@ impl Rows {
         (chosen < self.len()).then_some(chosen)
     }
 
-    fn choose(&self, at: u32) {
+    pub fn choose(&self, at: u32) {
         if at < self.len() {
             self.given.up_to(at);
             self.selection.set_selected(at);
@@ -231,11 +248,15 @@ impl Cells {
                 line.append(&text);
                 line.append(&about);
             }
-            Shape::Under => {
+            Shape::Under | Shape::Over => {
                 let both = gtk::Box::new(gtk::Orientation::Vertical, 0);
                 both.set_hexpand(true);
                 both.append(&text);
-                both.append(&about);
+                if shape == Shape::Under {
+                    both.append(&about);
+                } else {
+                    both.prepend(&about);
+                }
                 line.append(&both);
             }
         }
@@ -249,15 +270,19 @@ impl Cells {
         }
     }
 
-    fn of(line: &gtk::Widget) -> Option<Self> {
+    fn of(line: &gtk::Widget, shape: Shape) -> Option<Self> {
         let line = line.downcast_ref::<gtk::Box>()?.clone();
         let first = line.first_child()?;
         let side = line.last_child().and_downcast::<gtk::Label>()?;
-        let text = match first.downcast_ref::<gtk::Label>() {
+        let first = match first.downcast_ref::<gtk::Label>() {
             Some(text) => text.clone(),
             None => first.first_child().and_downcast::<gtk::Label>()?,
         };
-        let about = text.next_sibling().and_downcast::<gtk::Label>()?;
+        let second = first.next_sibling().and_downcast::<gtk::Label>()?;
+        let (text, about) = match shape {
+            Shape::Over => (second, first),
+            _ => (first, second),
+        };
         Some(Self {
             line,
             text,
@@ -284,9 +309,26 @@ impl Cells {
             }
         };
         set(&self.text, &row.text, row.is_code);
+        let strong = row.strong.as_ref().map(standing_out);
+        self.text.set_attributes(strong.as_ref());
         set(&self.about, &row.about, row.about_is_code);
         set(&self.side, &row.side, false);
     }
+}
+
+/// Bold and underlined, whatever the theme's colours are.
+fn standing_out(part: &Range<usize>) -> pango::AttrList {
+    let marks = pango::AttrList::new();
+    for mark in [
+        pango::AttrInt::new_weight(pango::Weight::Bold),
+        pango::AttrInt::new_underline(pango::Underline::Single),
+    ] {
+        let mut mark: pango::Attribute = mark.into();
+        mark.set_start_index(part.start as u32);
+        mark.set_end_index(part.end as u32);
+        marks.insert(mark);
+    }
+    marks
 }
 
 #[cfg(test)]

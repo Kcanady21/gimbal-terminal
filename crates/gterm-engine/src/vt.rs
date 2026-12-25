@@ -77,10 +77,24 @@ pub struct Colors {
     pub palette: [Rgb; 256],
 }
 
+/// A program asks for the person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Call {
+    /// It rang the bell.
+    Bell,
+    /// It has something to say (OSC 9 and 777). Either can be empty.
+    Message { title: String, body: String },
+}
+
+/// The longest part of a message that is kept, in characters.
+const MESSAGE: usize = 200;
+
 /// What a callback learned. Only plain notes: see the module's rules.
 #[derive(Default)]
 struct Heard {
     note: Option<Vec<u8>>,
+    /// The last one. A message says more than a bell.
+    call: Option<Call>,
     replies: Vec<u8>,
     held_since: Option<Instant>,
     /// The picture's render state while one is shown, for the hold callback.
@@ -123,6 +137,28 @@ unsafe extern "C" fn on_unknown(_: Handle, user: *mut c_void, sequence: *const s
         let bytes = std::slice::from_raw_parts(content.ptr, content.len);
         if bytes.starts_with(MARKER_OSC.as_bytes()) {
             (*user.cast::<Heard>()).note = Some(bytes.to_vec());
+        }
+    }
+}
+
+unsafe extern "C" fn on_bell(_: Handle, user: *mut c_void) {
+    // SAFETY: `user` is this terminal's `Heard`.
+    unsafe { (*user.cast::<Heard>()).call.get_or_insert(Call::Bell) };
+}
+
+unsafe extern "C" fn on_message(_: Handle, user: *mut c_void, message: *const sys::Notification) {
+    let read = |text: &sys::Str| {
+        // SAFETY: both strings live for the call.
+        let bytes = unsafe { std::slice::from_raw_parts(text.ptr, text.len) };
+        let text = String::from_utf8_lossy(bytes);
+        let plain = text.split(char::is_control).collect::<Vec<_>>().join(" ");
+        plain.trim().chars().take(MESSAGE).collect::<String>()
+    };
+    // SAFETY: as above, and the message lives for the call, too.
+    unsafe {
+        let (title, body) = (read(&(*message).title), read(&(*message).body));
+        if !(title.is_empty() && body.is_empty()) {
+            (*user.cast::<Heard>()).call = Some(Call::Message { title, body });
         }
     }
 }
@@ -192,6 +228,11 @@ impl Terminal {
             terminal.set(sys::option::UNKNOWN_SEQUENCE, on_unknown as *const c_void);
             terminal.set(sys::option::XTVERSION, on_name as *const c_void);
             terminal.set(sys::option::RENDER_HOLD, on_hold as *const c_void);
+            terminal.set(sys::option::BELL, on_bell as *const c_void);
+            terminal.set(
+                sys::option::DESKTOP_NOTIFICATION,
+                on_message as *const c_void,
+            );
             for (option, limit) in [
                 (sys::option::UNKNOWN_MAX_BYTES, MARKER_BYTES),
                 (sys::option::SCROLLBACK_MAX_BYTES, usize::MAX),
@@ -332,6 +373,12 @@ impl Terminal {
     pub fn take_replies(&mut self) -> Vec<u8> {
         // SAFETY: no library call is running, so nothing else uses it.
         unsafe { std::mem::take(&mut (*self.heard.as_ptr()).replies) }
+    }
+
+    /// Whether the program has asked for the person since the last time.
+    pub fn take_call(&mut self) -> Option<Call> {
+        // SAFETY: no library call is running, so nothing else uses it.
+        unsafe { (*self.heard.as_ptr()).call.take() }
     }
 
     // ----- size and colours -----------------------------------------------
@@ -1585,6 +1632,31 @@ pub(crate) mod tests {
         }
         assert!(t.memory() * 4 < before, "{} from {before}", t.memory());
         assert_eq!(t.text().lines().count(), 20_000);
+    }
+
+    #[test]
+    fn a_program_can_ask_for_the_person() {
+        let mut t = terminal(20, 4, "hello");
+        assert_eq!(t.take_call(), None);
+        t.write(b"a\x07b\x07");
+        assert_eq!(t.take_call(), Some(Call::Bell));
+        assert_eq!(t.take_call(), None);
+        let message = |title: &str, body: &str| {
+            Some(Call::Message {
+                title: title.into(),
+                body: body.into(),
+            })
+        };
+        t.write(b"\x1b]9;It's your turn\x07\x07");
+        assert_eq!(t.take_call(), message("", "It's your turn"));
+        t.write("\x1b]777;notify;Agent;Fertig – schau's dir an\x1b\\".as_bytes());
+        assert_eq!(t.take_call(), message("Agent", "Fertig – schau's dir an"));
+        // Nothing to say, or how far it is.
+        t.write(b"\x1b]9;\x07\x1b]9;4;1;50\x07");
+        assert_eq!(t.take_call(), None);
+        t.write(format!("\x1b]9;{}\x07", "x".repeat(1000)).as_bytes());
+        assert_eq!(t.take_call(), message("", &"x".repeat(MESSAGE)));
+        assert_eq!(t.text(), "helloab");
     }
 
     #[test]

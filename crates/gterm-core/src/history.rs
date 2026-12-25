@@ -12,14 +12,20 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::files;
+
 /// How many are kept. The file grows to [`MOST`] before it is cut back.
 const KEPT: usize = 20_000;
 const MOST: usize = 25_000;
+
+/// Commands that were run in the same second get times one after the other. Further
+/// apart than this, in seconds, somebody has set the clock back.
+const SAME_TIME: u64 = 60;
 
 /// Longer than this it's a file someone pasted, not a command to come back to.
 const LONGEST: usize = 64 << 10;
@@ -68,13 +74,13 @@ impl History {
     }
 
     /// Keep a command that is about to run in `folder`. Gives it back the way
-    /// it is kept, or `None` if it isn't.
+    /// it is kept, or `None` if it isn't. No two have the same time.
     pub fn add(
         &mut self,
         command: &str,
         folder: &Path,
         now: SystemTime,
-    ) -> io::Result<Option<Arc<str>>> {
+    ) -> io::Result<Option<Earlier>> {
         let command = command.trim_end().trim_start_matches('\n');
         if command.is_empty() || is_private(command) || command.len() > LONGEST {
             return Ok(None);
@@ -89,22 +95,35 @@ impl History {
             .last()
             .filter(|last| *last.command == *command && *last.folder == *folder)
         {
-            return Ok(Some(last.command.clone()));
+            return Ok(Some(last.clone()));
         }
-        let time = now
+        let mut time = now
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |time| time.as_secs());
-        let kept: Arc<str> = command.into();
-        commands.push(Earlier {
-            command: kept.clone(),
+        let last = commands.last().map_or(0, |last| last.time);
+        if (time..time + SAME_TIME).contains(&last) {
+            time = last + 1;
+        }
+        let kept = Earlier {
+            command: command.into(),
             folder: (*folder).into(),
             time,
-        });
+        };
+        commands.push(kept.clone());
         read?;
         if let Some(file) = &self.file {
             open(file)?.write_all(line(time, &folder, command).as_bytes())?;
         }
         Ok(Some(kept))
+    }
+
+    /// The command with this time, if it's still there.
+    pub fn at(&mut self, time: u64) -> Option<Arc<str>> {
+        let commands = self.commands().ok()?;
+        let found = commands.iter().rev().find(|one| one.time == time);
+        found
+            .filter(|_| time != 0)
+            .map(|found| found.command.clone())
     }
 
     /// The newest command that starts with this and goes on, one that ran in this
@@ -205,12 +224,7 @@ fn load(file: &Path, bash: Option<&Path>) -> io::Result<Vec<Earlier>> {
 
 /// To add to, and for nobody else to read.
 fn open(file: &Path) -> io::Result<File> {
-    if let Some(folder) = file.parent() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(folder)?;
-    }
+    files::make_folder_for(file)?;
     OpenOptions::new()
         .create(true)
         .append(true)
@@ -344,6 +358,18 @@ pub fn to_keep(text: &str, commands: &[String]) -> String {
     others.join("\n")
 }
 
+/// Where in a text that was kept the last of its commands start, these ones. None if
+/// they weren't kept.
+pub fn rest_of(text: &str, left: &[&str]) -> Option<usize> {
+    let mut start = None;
+    for command in left.iter().rev().filter(|command| !is_private(command)) {
+        let before = &text[..start.unwrap_or(text.len())];
+        // If bash sees it differently, it's better to have too much than too little.
+        start = Some(before.rfind(command.trim()).unwrap_or(0));
+    }
+    start
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,11 +425,45 @@ mod tests {
         assert_eq!(kept(" export KEY=1", &[" export KEY=1"]), "");
     }
 
+    #[test]
+    fn what_is_left_of_a_text_is_found_in_it() {
+        let rest = |text: &str, left: &[&str]| rest_of(text, left).map(|at| text[at..].to_string());
+        let rest = |text: &str, left: &[&str]| rest(text, left).unwrap_or("none".into());
+        assert_eq!(rest("ls\nls -l\nls", &["ls -l", "ls"]), "ls -l\nls");
+        assert_eq!(rest("ls\nls -l\nls", &["ls"]), "ls");
+        assert_eq!(rest("make # it\n\n./x  ", &["./x "]), "./x  ");
+        assert_eq!(rest("make\n./x", &["make", " KEY=1 y", "./x"]), "make\n./x");
+        assert_eq!(rest("make\n./x", &[" KEY=1 y"]), "none");
+        assert_eq!(rest("make\n./x", &["something", "./x"]), "make\n./x");
+        assert_eq!(rest("é", &["é"]), "é");
+    }
+
+    const WHEN: u64 = 1_798_000_000;
+
+    fn add_at(history: &mut History, command: &str, time: u64) -> Option<Earlier> {
+        let when = SystemTime::UNIX_EPOCH + Duration::from_secs(time);
+        let kept = history.add(command, Path::new("/home/x"), when);
+        kept.expect("written")
+    }
+
     fn add(history: &mut History, command: &str) -> Option<Arc<str>> {
-        let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_000_000);
-        history
-            .add(command, Path::new("/home/x"), when)
-            .expect("written")
+        add_at(history, command, WHEN).map(|kept| kept.command)
+    }
+
+    #[test]
+    fn a_command_is_found_by_its_time() {
+        let mut history = History::nowhere();
+        let mut times = Vec::new();
+        // Three in the same second, one a second later, and then the clock is set back.
+        for (command, time) in [("a", 0), ("b", 0), ("b", 0), ("c", 0), ("d", 1)] {
+            let kept = add_at(&mut history, command, WHEN + time).expect("kept");
+            assert_eq!(history.at(kept.time).as_deref(), Some(command));
+            times.push(kept.time - WHEN);
+        }
+        assert_eq!(times, [0, 1, 1, 2, 3]);
+        assert_eq!(add_at(&mut history, "e", 5).map(|it| it.time), Some(5));
+        assert_eq!(history.at(WHEN + 1).as_deref(), Some("b"));
+        assert_eq!((history.at(0), history.at(WHEN + 9)), (None, None));
     }
 
     #[test]

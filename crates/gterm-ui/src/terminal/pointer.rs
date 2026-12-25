@@ -23,6 +23,8 @@ enum Holding {
     #[default]
     Nothing,
     Selecting,
+    /// It went down on a link, which opens if it also comes up there.
+    Link,
     /// The program was told, and hears of its release too.
     Program(Button),
 }
@@ -107,7 +109,24 @@ impl TerminalTile {
                 tile.pointer_moved((x, y), motion.current_event_state());
             }
         });
+        let weak = Rc::downgrade(self);
+        motion.connect_leave(move |_| {
+            if let Some(tile) = weak.upgrade() {
+                tile.forget_link();
+            }
+        });
         self.output.add_controller(motion);
+        self.output.set_has_tooltip(true);
+        let weak = Rc::downgrade(self);
+        self.output
+            .connect_query_tooltip(move |_, x, y, _, tooltip| {
+                let tip = weak
+                    .upgrade()
+                    .filter(|tile| tile.pointer.holding.get() == Holding::Nothing)
+                    .and_then(|tile| tile.tip_at(x.into(), y.into()));
+                tooltip.set_text(tip.as_deref());
+                tip.is_some()
+            });
 
         let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
         wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -134,9 +153,38 @@ impl TerminalTile {
         });
     }
 
+    /// Where it was last.
+    pub(super) fn pointer_at(&self) -> (f64, f64) {
+        self.pointer.at.get()
+    }
+
+    pub(super) fn is_under_pointer(&self) -> bool {
+        let flags = self.output.state_flags();
+        flags.contains(gtk::StateFlags::PRELIGHT)
+    }
+
+    /// Keys such as Ctrl are held now, or no longer.
+    pub fn modifiers_changed(self: &Rc<Self>, state: gdk::ModifierType) {
+        if self.is_under_pointer() && self.pointer.holding.get() == Holding::Nothing {
+            self.look_for_link(self.pointer_at(), state);
+        }
+    }
+
+    /// Its shape says what a click does.
+    pub(super) fn show_shape(&self) {
+        let name = if self.shows_link() {
+            "pointer"
+        } else if self.pointer.is_arrow.get() {
+            "default"
+        } else {
+            "text"
+        };
+        self.output.set_cursor_from_name(Some(name));
+    }
+
     /// Where a point is on the running program's screen, in cells, if the
     /// program has asked for the mouse.
-    fn on_program(&self, (x, y): (f64, f64)) -> Option<(f64, f64)> {
+    pub(super) fn on_program(&self, (x, y): (f64, f64)) -> Option<(f64, f64)> {
         let session = self.session()?;
         let session = session.borrow();
         session
@@ -146,7 +194,11 @@ impl TerminalTile {
     }
 
     /// The program this point belongs to. With Shift, the person selects.
-    fn program_at(&self, at: (f64, f64), state: gdk::ModifierType) -> Option<(f64, f64)> {
+    pub(super) fn program_at(
+        &self,
+        at: (f64, f64),
+        state: gdk::ModifierType,
+    ) -> Option<(f64, f64)> {
         self.on_program(at)
             .filter(|(_, y)| *y >= 0.0 && !state.contains(gdk::ModifierType::SHIFT_MASK))
     }
@@ -171,6 +223,7 @@ impl TerminalTile {
             return;
         }
         match button {
+            Button::Left if self.shows_link() => self.pointer.holding.set(Holding::Link),
             Button::Left => {
                 self.pointer.holding.set(Holding::Selecting);
                 self.pointer.clicks.set(clicks);
@@ -192,7 +245,7 @@ impl TerminalTile {
         }
     }
 
-    pub(super) fn pointer_moved(&self, at: (f64, f64), state: gdk::ModifierType) {
+    pub(super) fn pointer_moved(self: &Rc<Self>, at: (f64, f64), state: gdk::ModifierType) {
         self.pointer.at.set(at);
         match self.pointer.holding.get() {
             Holding::Selecting => {
@@ -204,11 +257,12 @@ impl TerminalTile {
                     self.tell_program(Action::Move, Some(button), cell, state);
                 }
             }
+            Holding::Link => self.look_for_link(at, state),
             Holding::Nothing => {
+                self.look_for_link(at, state);
                 let cell = self.program_at(at, state);
                 if self.pointer.is_arrow.replace(cell.is_some()) != cell.is_some() {
-                    let name = if cell.is_some() { "default" } else { "text" };
-                    self.output.set_cursor_from_name(Some(name));
+                    self.show_shape();
                 }
                 if let Some(cell) = cell {
                     self.tell_program(Action::Move, None, cell, state);
@@ -217,16 +271,18 @@ impl TerminalTile {
         }
     }
 
-    pub(super) fn pointer_released(&self, at: (f64, f64), state: gdk::ModifierType) {
+    pub(super) fn pointer_released(self: &Rc<Self>, at: (f64, f64), state: gdk::ModifierType) {
         self.pointer.at.set(at);
         match self.pointer.holding.take() {
             Holding::Nothing => {}
+            Holding::Link => self.open_shown(),
             Holding::Selecting => {
                 self.output.end_selecting();
                 if let Some(text) = self.output.selected_text() {
                     self.output.primary_clipboard().set_text(&text);
                 } else if self.pointer.clicks.get() == 1 {
                     self.clicked(at.1);
+                    self.open_at(at, state);
                 }
             }
             Holding::Program(button) => {

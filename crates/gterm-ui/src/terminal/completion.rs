@@ -10,8 +10,8 @@ use gterm_core::shell_text::{Here, Place, here};
 use gterm_engine::words::{self, Answer, Asking, Question};
 
 use super::choices::{Choice, Edit, Kind, choices, common, fitting, typed};
-use super::rows::{Row, Rows, Shape};
 use super::*;
+use crate::rows::{Row, Rows, Shape};
 
 /// After this long, say that the answer is still coming.
 const SLOW: Duration = Duration::from_millis(400);

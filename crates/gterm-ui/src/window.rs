@@ -6,7 +6,9 @@
 //! `gterm_core::workspace` decides what goes where. This keeps the terminals,
 //! shows what the model says, and asks before it ends a program.
 
+mod find;
 mod menus;
+mod news;
 #[cfg(test)]
 pub mod tests;
 
@@ -30,6 +32,8 @@ use crate::title_bar::{
 use gterm_core::APP_NAME;
 use gterm_core::command::{Caller, Invocation};
 use gterm_core::config::TitleBarMode;
+use gterm_core::news::Mark;
+use gterm_core::tabs::{OpenTab, OpenWindow};
 use gterm_core::workspace::{
     self, AddColumn, Drop, FocusDir, GroupId, SplitLayout, TabId, WorkspaceError, add_column_plan,
 };
@@ -42,6 +46,8 @@ pub struct GroupView {
     pub active: bool,
     pub selected: bool,
     pub split: bool,
+    /// What happened in it since somebody last looked.
+    pub mark: Option<Mark>,
 }
 
 pub struct TerminalWindow {
@@ -59,12 +65,18 @@ pub struct TerminalWindow {
     model: RefCell<workspace::Window>,
     /// In no order. The model has the order.
     terminals: RefCell<Vec<Rc<TerminalTile>>>,
+    find: find::Find,
     toast: adw::ToastOverlay,
     blur: RefCell<Blur>,
     /// The window may go: nothing runs in it, or the person said so.
     closing: Cell<bool>,
+    /// It goes because its terminals were closed.
+    emptied: Cell<bool>,
     /// A question is up.
     asking: Cell<bool>,
+    /// On the tests' display no window is ever in front.
+    #[cfg(test)]
+    pretends_active: Cell<bool>,
 }
 
 fn id_of(terminal: &TerminalTile) -> TabId {
@@ -74,6 +86,48 @@ fn id_of(terminal: &TerminalTile) -> TabId {
 impl TerminalWindow {
     /// A window with one terminal.
     pub fn new(state: &Rc<State>, application: &adw::Application, start: Start) -> Rc<Self> {
+        let first = TerminalTile::new(state.next_tab_id(), start, &state.shared);
+        let model = workspace::Window::new(id_of(&first));
+        Self::with(state, application, vec![first], model)
+    }
+
+    /// A window that was open before. None if it had no terminal.
+    pub fn again(
+        state: &Rc<State>,
+        application: &adw::Application,
+        saved: OpenWindow,
+    ) -> Option<Rc<Self>> {
+        let mut terminals = Vec::new();
+        let mut open = |tab: OpenTab| {
+            let start = Start { tab, program: None };
+            let terminal = TerminalTile::new(state.next_tab_id(), start, &state.shared);
+            let id = id_of(&terminal);
+            terminals.push(terminal);
+            id
+        };
+        let groups = saved.groups.into_iter();
+        let groups = groups.map(|group| group.map(&mut open)).collect();
+        let model = workspace::Window::restored(groups, saved.focused)?;
+        Some(Self::with(state, application, terminals, model))
+    }
+
+    /// What the next start needs to know of it.
+    pub fn to_keep(&self) -> OpenWindow {
+        let (groups, focused) = self.model.borrow().saved();
+        let tab = |id| self.terminal(id).map(|it| it.to_keep()).unwrap_or_default();
+        OpenWindow {
+            groups: groups.into_iter().map(|group| group.map(tab)).collect(),
+            focused,
+        }
+    }
+
+    /// A window with these terminals, which the model knows.
+    fn with(
+        state: &Rc<State>,
+        application: &adw::Application,
+        terminals: Vec<Rc<TerminalTile>>,
+        model: workspace::Window,
+    ) -> Rc<Self> {
         let scale = state.scale();
         let title_bar = state.title_bar_mode();
         let compositor_can_draw = compositor_draws_title_bars();
@@ -109,9 +163,12 @@ impl TerminalWindow {
         let area = gtk::Box::new(gtk::Orientation::Vertical, 0);
         area.set_hexpand(true);
         area.set_vexpand(true);
-        root.append(&area);
+        let find = find::Find::new();
+        let over = gtk::Overlay::new();
+        over.set_child(Some(&area));
+        over.add_overlay(&find.panel);
+        root.append(&over);
 
-        let first = TerminalTile::new(state.next_tab_id(), start, &state.shared);
         let ui = Rc::new(Self {
             blur: RefCell::new(Blur::attach(window.upcast_ref(), scale, state.opacity())),
             window,
@@ -123,14 +180,21 @@ impl TerminalWindow {
             split_view: RefCell::default(),
             dissolving: RefCell::default(),
             shown_group: Cell::default(),
-            model: RefCell::new(workspace::Window::new(id_of(&first))),
+            model: RefCell::new(model),
             terminals: RefCell::default(),
+            find,
             toast,
             closing: Cell::new(false),
+            emptied: Cell::new(false),
             asking: Cell::new(false),
+            #[cfg(test)]
+            pretends_active: Cell::default(),
         });
-        ui.adopt(first);
+        for terminal in terminals {
+            ui.adopt(terminal);
+        }
         ui.wire();
+        ui.wire_find(&over);
         header.wire(&ui);
         ui.show();
         ui.focus_terminal();
@@ -154,6 +218,9 @@ impl TerminalWindow {
                 });
                 return glib::Propagation::Stop;
             }
+            if !ui.emptied.get() {
+                ui.state.window_closes(&ui);
+            }
             ui.gone();
             glib::Propagation::Proceed
         });
@@ -167,6 +234,7 @@ impl TerminalWindow {
         self.window.connect_is_active_notify(move |window| {
             if let Some(ui) = weak.upgrade().filter(|_| window.is_active()) {
                 ui.state.note_focused(&ui);
+                ui.look();
             }
         });
         let weak = Rc::downgrade(self);
@@ -188,10 +256,11 @@ impl TerminalWindow {
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
-        keys.connect_key_pressed(move |controller, _, _, _| {
-            let used = weak
-                .upgrade()
-                .is_some_and(|ui| ui.program_key(controller, true));
+        keys.connect_key_pressed(move |controller, key, _, state| {
+            let used = weak.upgrade().is_some_and(|ui| {
+                ui.held(key, true, state);
+                ui.program_key(controller, true)
+            });
             if used {
                 glib::Propagation::Stop
             } else {
@@ -199,12 +268,23 @@ impl TerminalWindow {
             }
         });
         let weak = Rc::downgrade(self);
-        keys.connect_key_released(move |controller, _, _, _| {
+        keys.connect_key_released(move |controller, key, _, state| {
             if let Some(ui) = weak.upgrade() {
+                ui.held(key, false, state);
                 ui.program_key(controller, false);
             }
         });
         self.window.add_controller(keys);
+    }
+
+    /// If that key is one like Ctrl, the terminal under the pointer has to know.
+    fn held(&self, key: gdk::Key, pressed: bool, before: gdk::ModifierType) {
+        let now = held_after(key, pressed, before);
+        if now != before {
+            for terminal in self.terminals.borrow().iter() {
+                terminal.modifiers_changed(now);
+            }
+        }
     }
 
     /// Give a running program its keys: all but the app's own shortcuts.
@@ -228,12 +308,14 @@ impl TerminalWindow {
 
     /// The window is going away, and its shells with it.
     fn gone(&self) {
-        drop(self.terminals.take());
+        for terminal in self.terminals.take() {
+            self.state.withdraw_notification(terminal.id());
+        }
         self.state.unregister_window(&self.window);
     }
 
     /// Something may still be on its way to a window that has closed.
-    fn is_gone(&self) -> bool {
+    pub fn is_gone(&self) -> bool {
         self.terminals.borrow().is_empty()
     }
 
@@ -296,6 +378,9 @@ impl TerminalWindow {
                 }
             }
             Notice::Menu(x, y) => self.terminal_menu(id, x, y),
+            Notice::Waits => self.state.tabs_changed(),
+            Notice::Ended => self.run_is_over(id),
+            Notice::Called => self.called(id),
             Notice::Command(name) => {
                 self.focus_view(id);
                 self.state.dispatch(Caller::Ui, Invocation::new(name));
@@ -318,9 +403,11 @@ impl TerminalWindow {
         let Some(terminal) = self.terminal(id) else {
             return;
         };
+        self.state.tabs_changed();
         self.header.set_titles(&self.group_views());
         if let Some(view) = self.split_view.borrow().as_ref() {
-            view.set_title(id, &terminal.title(), &terminal.tooltip());
+            let tooltip = told(terminal.tooltip(), terminal.mark());
+            view.set_title(id, &terminal.title(), &tooltip, terminal.mark());
         }
         self.update_title();
     }
@@ -331,6 +418,10 @@ impl TerminalWindow {
             .iter()
             .find(|terminal| id_of(terminal) == id)
             .cloned()
+    }
+
+    pub fn has_terminal(&self, id: TabId) -> bool {
+        self.terminal(id).is_some()
     }
 
     pub fn focused_id(&self) -> TabId {
@@ -345,12 +436,7 @@ impl TerminalWindow {
 
     /// Where a new terminal starts: where the focused one is.
     pub fn current_folder(&self) -> PathBuf {
-        let folder = self.focused_terminal().current_folder();
-        if folder.is_dir() {
-            folder
-        } else {
-            glib::home_dir()
-        }
+        self.focused_terminal().current_folder()
     }
 
     fn tab_ids(&self) -> Vec<TabId> {
@@ -404,7 +490,12 @@ impl TerminalWindow {
             .window
             .downcast_ref::<adw::ApplicationWindow>()
             .is_some_and(|window| window.visible_dialog().is_some());
-        if !dialog && !self.asking.get() {
+        if dialog || self.asking.get() {
+            return;
+        }
+        if self.find.is_open() {
+            self.find.entry.grab_focus_without_selecting();
+        } else {
             self.focused_terminal().focus();
         }
     }
@@ -465,7 +556,9 @@ impl TerminalWindow {
     }
 
     fn show(self: &Rc<Self>) {
+        self.state.tabs_changed();
         self.keeping_keyboard(|| self.show_body());
+        self.look();
         self.header.refresh(self);
         self.update_title();
     }
@@ -515,7 +608,8 @@ impl TerminalWindow {
                 Some(TileInfo {
                     id: *id,
                     title: terminal.title(),
-                    tooltip: terminal.tooltip(),
+                    tooltip: told(terminal.tooltip(), terminal.mark()),
+                    mark: terminal.mark(),
                     body: terminal.widget(),
                 })
             })
@@ -603,10 +697,12 @@ impl TerminalWindow {
                     let terminal = terminals.first()?;
                     (terminal.title(), terminal.tooltip())
                 };
+                let mark = terminals.iter().filter_map(|it| it.mark()).max();
                 Some(GroupView {
                     id: *id,
                     title,
-                    tooltip,
+                    tooltip: told(tooltip, mark),
+                    mark,
                     active: group.tabs.contains(&model.focused_tab),
                     selected: model.selection.selected.get(index) == Some(&true),
                     split: group.is_split(),
@@ -834,6 +930,7 @@ impl TerminalWindow {
             return;
         }
         if open.len() == self.tab_count() {
+            self.emptied.set(true);
             self.close_at_once();
             return;
         }
@@ -842,6 +939,9 @@ impl TerminalWindow {
             if let Err(error) = remove_tile(&mut self.model.borrow_mut(), *id) {
                 crate::log!("window", "cannot close {id}: {error}");
             }
+        }
+        for id in &open {
+            self.state.withdraw_notification(id.raw());
         }
         // Shown first, so that a closing pane's widget has left the window.
         self.show();
@@ -856,7 +956,11 @@ impl TerminalWindow {
     /// Close the window without a question.
     pub fn close_at_once(&self) {
         self.closing.set(true);
-        self.window.close();
+        if self.window.is_realized() {
+            self.window.close();
+        } else {
+            self.window.destroy(); // it was about to be shown
+        }
     }
 
     /// Go on with what ends these commands, if the person says so. With nothing
@@ -939,6 +1043,29 @@ impl TerminalWindow {
             terminal.restyle();
         }
     }
+}
+
+/// The modifiers that are held after this key. Its event only has those from before it.
+fn held_after(key: gdk::Key, pressed: bool, before: gdk::ModifierType) -> gdk::ModifierType {
+    use gdk::Key;
+    let this = match key {
+        Key::Control_L | Key::Control_R => gdk::ModifierType::CONTROL_MASK,
+        Key::Shift_L | Key::Shift_R => gdk::ModifierType::SHIFT_MASK,
+        _ => return before,
+    };
+    if pressed {
+        before | this
+    } else {
+        before - this
+    }
+}
+
+/// A tooltip, with what happened in there.
+fn told(mut tooltip: String, mark: Option<Mark>) -> String {
+    if let Some(mark) = mark {
+        tooltip = format!("{}\n{tooltip}", mark.says());
+    }
+    tooltip
 }
 
 /// Take a terminal out of the model. The focus stays where it is, unless it was

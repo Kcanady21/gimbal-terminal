@@ -118,6 +118,10 @@ window.gimbal-look, window.gimbal-look.background {{ background-color: {window_b
 .gl-pill-close:hover {{ background-color: {HOVER_STRONG}; }}
 .gl-pill-close:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-pill.active .gl-pill-close {{ color: {RAISED_FG}; border-color: {RAISED_FG}; }}
+.gl-mark {{ min-width: {gm}px; min-height: {gm}px; border-radius: {rp}px; margin-right: {gs}px; }}
+.gl-mark.done {{ background-color: {OUTLINE}; }}
+.gl-mark.failed {{ background-color: {ERROR}; }}
+.gl-mark.wants {{ min-width: {gs}px; min-height: {gs}px; border: {gs2}px solid {OUTLINE}; background-color: {FG}; }}
 .gl-pill-wrap {{ transition: transform {slide_ms}ms; }}
 .gl-pill-wrap.slide-left {{ transform: translateX(-{pitch}px); }}
 .gl-pill-wrap.slide-right {{ transform: translateX({pitch}px); }}
@@ -152,6 +156,7 @@ label.gl-menu-item:hover {{ background-color: transparent; }}
 /* The Settings dialog and its Keyboard Shortcuts page. */
 .gl-settings-dialog {{ color: {FG}; }}
 .gl-settings-row {{ min-height: {menu_h}px; }}
+.gl-settings-note {{ font-size: {trow}px; }}
 .gl-settings-name {{ color: {FG}; font-size: {trow}px; }}
 .gl-settings-dialog .gl-segments {{ margin-left: {gs}px; }}
 .gl-shortcut-name {{ color: {FG}; font-size: {trow}px; }}
@@ -211,6 +216,12 @@ window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimb
 .gl-choice-list > row {{ padding: 0; border-radius: {ri}px; background-color: transparent; }}
 .gl-choice-list > row:hover {{ background-color: {HOVER}; }}
 .gl-choice-list > row:selected {{ background-color: alpha(@accent_bg_color, 0.45); }}
+.gl-choice-list.gl-with-headings > row:selected, .gl-choice-list.gl-with-headings > row:hover {{ background-color: transparent; }}
+.gl-with-headings > row .gl-choice-text {{ padding: 0 {gs2}px; border-radius: {ri}px; }}
+.gl-with-headings > row:hover .gl-choice-text {{ background-color: {HOVER}; }}
+.gl-with-headings > row:selected .gl-choice-text {{ background-color: alpha(@accent_bg_color, 0.45); }}
+.gl-with-headings .gl-choice {{ padding: 0; }}
+.gl-with-headings .gl-choice-about {{ margin-top: {gs}px; }}
 .gl-choice {{ padding: {gs2}px {gs}px; }}
 .gl-choice-text {{ color: {FG}; font-size: {small_text}px; }}
 .gl-choice-about {{ color: alpha({FG}, 0.65); font-size: {tsmall}px; }}

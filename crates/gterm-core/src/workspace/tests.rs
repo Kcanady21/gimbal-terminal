@@ -286,6 +286,23 @@ fn a_new_tile_beside_a_single_tab_makes_a_split() {
 }
 
 #[test]
+fn every_split_has_a_number_of_its_own() {
+    let mut window = window(3);
+    for pill in 0..3 {
+        window.pill_click(pill).unwrap();
+        let new = tab(10 + pill as u64);
+        if pill == 1 {
+            window.add_column(Some(new)).unwrap();
+        } else {
+            window.show_in_new_tile(new).unwrap();
+        }
+        let group = window.focused_group().unwrap();
+        assert_eq!(group.title(), format!("Group {}", pill + 1));
+        window.check_invariants().unwrap();
+    }
+}
+
+#[test]
 fn a_tile_moves_to_a_tab_of_its_own_after_the_split() {
     let mut window = window(3);
     select(&mut window, &[0, 1]);
@@ -388,4 +405,116 @@ fn adding_a_tile_to_a_split_group_keeps_the_invariants() {
         vec![vec![tab(0), tab(2)], vec![tab(1), tab(9)]]
     );
     assert!(window.check_invariants().is_ok());
+}
+
+/// What matters of a window: everything but the numbers of its groups, and which pills
+/// are selected.
+fn looks(window: &Window) -> (Vec<SavedGroup<TabId>>, usize, TabId) {
+    let (groups, focused) = window.saved();
+    (groups, focused, window.focused_tab)
+}
+
+#[test]
+fn a_window_is_the_same_after_it_was_saved_whatever_was_done_to_it() {
+    // The same steps each time, but any kind of them.
+    let mut dice = 7_u32;
+    let mut roll = |sides: usize| {
+        dice = dice.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (dice >> 16) as usize % sides
+    };
+    let mut layouts = BTreeSet::new();
+    for _ in 0..60 {
+        let mut window = window(6);
+        for step in 0..12 {
+            let pill = roll(window.pills.len());
+            let order = window.order();
+            let tab_of_it = order[roll(order.len())];
+            let direction = [
+                FocusDir::Left,
+                FocusDir::Right,
+                FocusDir::Up,
+                FocusDir::Down,
+            ];
+            let _ = match roll(9) {
+                0 => window.group_add_tab(pill),
+                1 => window.add_column(Some(tab(100 + step))),
+                2 => window.move_tile(direction[roll(4)]),
+                3 => window.focus_tab(tab_of_it),
+                4 => window.move_to_own_tab(tab_of_it),
+                5 => window.group_rename("Tests"),
+                6 => window.pill_click(pill),
+                7 => window.show_in_new_tile(tab(200 + step)),
+                _ => {
+                    let id = window.focused_group().unwrap().id;
+                    let group = window.groups.get_mut(&id).unwrap();
+                    group.layout.widths[0] = Width::Hand(300 + step as i32);
+                    let count = group.layout.columns[0].len();
+                    group.layout.heights[0] = Heights::Hand(vec![200; count]);
+                    normalize(&mut window.groups, id);
+                    Ok(())
+                }
+            };
+            window.check_invariants().unwrap();
+        }
+        let (groups, focused) = window.saved();
+        layouts.insert(format!("{groups:?}"));
+        let again = Window::restored(groups, focused).expect("a window");
+        again.check_invariants().unwrap();
+        assert_eq!(looks(&again), looks(&window));
+    }
+    assert!(layouts.len() > 50, "they were hardly different");
+}
+
+#[test]
+fn what_does_not_fit_together_gets_its_default() {
+    let group = |tabs: &[u64], columns: &[usize]| SavedGroup {
+        name: None,
+        number: 2,
+        tabs: tabs.iter().map(|raw| tab(*raw)).collect(),
+        columns: columns.to_vec(),
+        heights: vec![Heights::Hand(vec![100]), Heights::Hand(vec![100, -1])],
+        widths: vec![Width::Hand(0), Width::Hand(400), Width::Hand(7)],
+        focused: 9,
+    };
+    let restored = |groups: &[SavedGroup<TabId>], focused: usize| {
+        let window = Window::restored(groups.to_vec(), focused)?;
+        window.check_invariants().unwrap();
+        Some(window)
+    };
+    assert!(restored(&[], 0).is_none());
+    assert!(restored(&[group(&[], &[1, 1])], 0).is_none());
+
+    let window = restored(&[group(&[], &[]), group(&[1, 2, 3], &[1, 2])], 5).unwrap();
+    let layout = &window.focused_group().unwrap().layout;
+    assert_eq!(layout.columns, [vec![tab(1)], vec![tab(2), tab(3)]]);
+    assert_eq!(layout.widths, [Width::Default, Width::Hand(400)]);
+    assert_eq!(layout.heights, [Heights::Hand(vec![100]), Heights::Default]);
+    assert_eq!(window.focused_tab, tab(1), "there is no tenth");
+
+    // Columns that don't hold all the tabs, and two groups with the same number.
+    let wrong: [&[usize]; 5] = [&[], &[3], &[1, 1], &[0, 3], &[2, 2]];
+    let groups = wrong.iter().enumerate();
+    let groups: Vec<_> = groups
+        .map(|(at, columns)| {
+            group(
+                &[at as u64 * 3, at as u64 * 3 + 1, at as u64 * 3 + 2],
+                columns,
+            )
+        })
+        .collect();
+    let mut window = restored(&groups, 4).unwrap();
+    assert_eq!(window.focused_tab, tab(12));
+    let numbers = window.groups.values().map(|group| group.number);
+    assert_eq!(numbers.collect::<Vec<_>>(), [2, 1, 3, 4, 5]);
+    for group in window.groups.values() {
+        assert_eq!(column_counts(&group.layout.columns), [2, 1]);
+        assert_eq!(group.layout.widths, [Width::Default; 2]);
+    }
+    // And it goes on from there.
+    window.add_standalone(tab(50), None);
+    window.group_close().unwrap();
+    window.check_invariants().unwrap();
+    // A single one has no columns to speak of.
+    let window = restored(&[group(&[1], &[4, 4])], 0).unwrap();
+    assert_eq!(columns(&window), [[tab(1)]]);
 }

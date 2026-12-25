@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use gtk::{gio, glib};
 
 use gterm_core::manual::Manual;
+use gterm_core::news::is_name;
 use gterm_core::pages::{All, Pages};
 use gterm_engine::help::Manuals;
 
@@ -199,6 +200,22 @@ impl Help {
             what: String::new(),
             about,
         })
+    }
+
+    /// What a command is called, for others to see: `git commit`. Only words that are
+    /// known to be names: the rest of them can be anything.
+    pub async fn short_name(&self, words: &[String]) -> Option<String> {
+        let first = words.first()?;
+        let own = first.rsplit('/').next().filter(|own| is_name(own))?;
+        let Some(command) = program(first) else {
+            return Some(own.to_string());
+        };
+        let names = self.names(words).await;
+        let closest = names.first()?;
+        let sub = words[1..]
+            .iter()
+            .find(|word| joined(command, word) == *closest);
+        Some(sub.map_or(own.to_string(), |sub| format!("{own} {sub}")))
     }
 
     /// Whether bash has this one built in.
@@ -473,6 +490,24 @@ esac
             );
             assert_eq!(help.name_for(&words("ctl")).await.as_deref(), Some("ctl"));
             assert_eq!(help.name_for(&words("nothing")).await, None);
+        });
+    }
+
+    #[gtk::test]
+    fn a_command_is_named_without_what_it_was_given() {
+        with_help(async |help: Help| {
+            for (text, expected) in [
+                ("git commit -m secret", Some("git commit")),
+                ("git push origin secret", Some("git")),
+                ("/usr/bin/tar xf secret", Some("tar")),
+                ("./build.sh secret", Some("build.sh")),
+                ("unknown secret", Some("unknown")),
+                ("$x", None),
+                ("", None),
+            ] {
+                let name = help.short_name(&words(text)).await;
+                assert_eq!(name.as_deref(), expected, "{text}");
+            }
         });
     }
 

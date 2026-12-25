@@ -17,8 +17,8 @@ use crate::title_bar::compositor_draws_title_bars;
 use crate::window::TerminalWindow;
 use gterm_core::command::{Caller, Invocation};
 use gterm_core::config::{
-    FAILS_GO_ON, FAILS_STOP, NEWEST_BOTTOM, NEWEST_TOP, OFF, ON, READING_GRAY, READING_PAPER,
-    READING_THEME,
+    FAILS_GO_ON, FAILS_STOP, NEWEST_BOTTOM, NEWEST_TOP, NOTIFY_1_MIN, NOTIFY_10_S, NOTIFY_NEVER,
+    OFF, ON, READING_GRAY, READING_PAPER, READING_THEME,
 };
 
 /// The dialog's design width and height at scale 1.00. Both are clamped to the
@@ -76,12 +76,19 @@ pub fn show(ui: &Rc<TerminalWindow>) -> adw::Dialog {
     appearance
         .box_
         .append(&on_off_row(ui, "Explain Commands", "terminal.explanations"));
+    appearance.box_.append(&section_label("Notifications"));
+    appearance.box_.append(&notify_row(ui));
+    appearance.box_.append(&on_off_row(
+        ui,
+        "Programs May Ask for Me",
+        "terminal.program-calls",
+    ));
     appearance.box_.append(&section_label("Fonts"));
     appearance.box_.append(&font_row(ui, false));
     appearance.box_.append(&font_row(ui, true));
 
     let window_page = page(scale);
-    window_page.box_.append(&title_bar_page(ui));
+    window_page.box_.append(&windows_page(ui));
 
     let snippets_page = page(scale);
     snippets_page.box_.append(&crate::snippets::page(ui));
@@ -230,6 +237,7 @@ fn note(text: &str) -> gtk::Label {
         .halign(gtk::Align::Start)
         .build();
     label.add_css_class("dim-label");
+    label.add_css_class("gl-settings-note");
     label
 }
 
@@ -284,13 +292,30 @@ fn fails_row(ui: &Rc<TerminalWindow>) -> gtk::Box {
     row("When One of Several Fails", &segmented)
 }
 
-/// Something that is shown while a command is written.
+/// How long a command runs before its end is told.
+fn notify_row(ui: &Rc<TerminalWindow>) -> gtk::Box {
+    let current = ui.state().config().notify_after.clone();
+    let segmented = segments(
+        ui,
+        &[
+            (NOTIFY_10_S, "After 10 s"),
+            (NOTIFY_1_MIN, "After 1 min"),
+            (NOTIFY_NEVER, "Never"),
+        ],
+        &current,
+        |value| Invocation::new("terminal.notify-after").arg("value", value),
+    );
+    row("Tell Me When a Command Ends", &segmented)
+}
+
+/// Something that is on or off.
 fn on_off_row(ui: &Rc<TerminalWindow>, label: &str, command: &'static str) -> gtk::Box {
     let config = ui.state().config();
-    let current = if command == "terminal.suggestions" {
-        config.suggestions.clone()
-    } else {
-        config.explanations.clone()
+    let current = match command {
+        "terminal.suggestions" => config.suggestions.clone(),
+        "terminal.explanations" => config.explanations.clone(),
+        "tab.bring-back" => config.bring_back_tabs.clone(),
+        _ => config.program_calls.clone(),
     };
     drop(config);
     let segmented = segments(ui, &[(ON, "On"), (OFF, "Off")], &current, move |value| {
@@ -366,8 +391,13 @@ fn font_row(ui: &Rc<TerminalWindow>, terminal: bool) -> gtk::Box {
     row(label, &controls)
 }
 
-fn title_bar_page(ui: &Rc<TerminalWindow>) -> gtk::Box {
+fn windows_page(ui: &Rc<TerminalWindow>) -> gtk::Box {
     let box_ = gtk::Box::new(gtk::Orientation::Vertical, scaled(GAP_M, 1.0));
+    box_.append(&on_off_row(ui, "Bring Back My Tabs", "tab.bring-back"));
+    box_.append(&note(
+        "What was open when Gimbal Terminal ended opens again the next time. A command that \
+         was still running waits in its command box.",
+    ));
     if !compositor_draws_title_bars() {
         box_.append(&note(
             "This desktop doesn't offer the title-bar protocol, so Gimbal Terminal always draws \

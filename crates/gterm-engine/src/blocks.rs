@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::shell::Marker;
+use crate::vt::Call;
 
 /// What the rules need of a terminal.
 pub trait Screen {
@@ -102,6 +103,8 @@ pub enum Event {
     Finished(u64),
     /// Bash waits for a command.
     Ready,
+    /// The running program asks for the person.
+    Called(Call),
     /// Typed while a command ran, and read by nothing. It was on bash's line,
     /// where nobody sees it, so it has been taken off.
     TypedAhead(String),

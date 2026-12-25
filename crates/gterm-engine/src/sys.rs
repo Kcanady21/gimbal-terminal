@@ -75,6 +75,14 @@ pub struct Unknown {
     pub value: UnknownValue,
 }
 
+/// `GhosttyTerminalDesktopNotification`, terminal.h:1157: 32 bytes, a frozen
+/// layout.
+#[repr(C)]
+pub struct Notification {
+    pub title: Str,
+    pub body: Str,
+}
+
 /// `GhosttyTerminalModeConfig`, terminal.h
 #[repr(C)]
 #[derive(Default)]
@@ -134,6 +142,14 @@ pub struct Selection {
     pub start: GridRef,
     pub end: GridRef,
     pub rectangle: bool,
+}
+
+/// `GhosttySelectionBuffer`, selection.h:142
+#[repr(C)]
+pub struct Selections {
+    pub ptr: *mut Selection,
+    pub cap: usize,
+    pub len: usize,
 }
 
 /// `GhosttyTerminalSelectWordOptions`, selection.h:179. `size` must be set.
@@ -274,6 +290,7 @@ const _: () = assert!(size_of::<Point>() == 24);
 const _: () = assert!(size_of::<GridRef>() == 16);
 const _: () = assert!(size_of::<Selection>() == 40);
 const _: () = assert!(size_of::<Unknown>() == 136);
+const _: () = assert!(size_of::<Notification>() == 32);
 
 unsafe extern "C" {
     /// build_info.h:264
@@ -346,6 +363,34 @@ unsafe extern "C" {
     ) -> i32;
     /// grid_ref.h:122
     pub fn ghostty_grid_ref_cell(at: *const GridRef, out: *mut u64) -> i32;
+
+    /// grid_ref.h:184
+    pub fn ghostty_grid_ref_graphemes(
+        at: *const GridRef,
+        out: *mut u32,
+        len: usize,
+        written: *mut usize,
+    ) -> i32;
+    /// grid_ref.h:226
+    pub fn ghostty_grid_ref_hyperlink_uri(
+        at: *const GridRef,
+        out: *mut u8,
+        len: usize,
+        written: *mut usize,
+    ) -> i32;
+
+    /// search.h:239
+    pub fn ghostty_search_new(allocator: *const c_void, out: *mut Handle, terminal: Handle) -> i32;
+    /// search.h:257
+    pub fn ghostty_search_free(search: Handle);
+    /// search.h:276
+    pub fn ghostty_search_tick(search: Handle, status: *mut i32) -> i32;
+    /// search.h:301
+    pub fn ghostty_search_feed(search: Handle) -> i32;
+    /// search.h:400
+    pub fn ghostty_search_set(search: Handle, option: i32, value: *const c_void) -> i32;
+    /// search.h:427
+    pub fn ghostty_search_get(search: Handle, data: i32, out: *mut c_void) -> i32;
 
     /// screen.h:351
     pub fn ghostty_cell_get(cell: u64, data: i32, out: *mut c_void) -> i32;
@@ -489,6 +534,7 @@ pub const OUT_OF_SPACE: i32 = -3;
 pub mod option {
     pub const USERDATA: i32 = 1;
     pub const WRITE_PTY: i32 = 2;
+    pub const BELL: i32 = 3;
     pub const XTVERSION: i32 = 5;
     pub const COLOR_FOREGROUND: i32 = 12;
     pub const COLOR_BACKGROUND: i32 = 13;
@@ -498,6 +544,7 @@ pub mod option {
     pub const SELECTION: i32 = 22;
     pub const SCROLLBACK_MAX_BYTES: i32 = 28;
     pub const SCROLLBACK_MAX_LINES: i32 = 29;
+    pub const DESKTOP_NOTIFICATION: i32 = 30;
     pub const MODE_DEFAULT: i32 = 34;
     pub const UNKNOWN_SEQUENCE: i32 = 36;
     pub const UNKNOWN_MAX_BYTES: i32 = 37;
@@ -529,6 +576,16 @@ pub mod format {
     pub const UNWRAP: i32 = 2;
     pub const SELECTION: i32 = 4;
     pub const EXTRAS: i32 = 5;
+}
+
+/// `GhosttySearchStatus`, `…Data` and `…Option`, search.h
+pub mod search {
+    pub const FEED_REQUIRED: i32 = 1;
+    pub const COMPLETE: i32 = 2;
+    pub const STATUS: i32 = 1;
+    pub const TOTAL_MATCHES: i32 = 3;
+    pub const MATCHES: i32 = 6;
+    pub const NEEDLE: i32 = 1;
 }
 
 /// `GhosttyMouseEncoderOption`, mouse/encoder.h:175

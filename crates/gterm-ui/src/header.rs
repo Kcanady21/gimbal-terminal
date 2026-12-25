@@ -24,6 +24,7 @@ use crate::platform;
 use crate::window::{GroupView, TerminalWindow};
 use gterm_core::command::{Caller, Invocation};
 use gterm_core::config::{READING_GRAY, READING_PAPER};
+use gterm_core::news::Mark;
 
 #[derive(Clone, Copy)]
 struct DragState {
@@ -287,11 +288,18 @@ impl Header {
     /// also while a pill is dragged or its menu is open.
     pub fn set_titles(&self, views: &[GroupView]) {
         let pills = self.pills.borrow();
-        if self.collapsed.get() || pills.len() != views.len() {
+        let pill = |wrap: &gtk::Widget| wrap.first_child().and_downcast::<gtk::CenterBox>();
+        if self.collapsed.get() {
+            if let Some(pill) = pills.first().and_then(pill) {
+                mark_all(&pill, views);
+            }
+            return;
+        }
+        if pills.len() != views.len() {
             return;
         }
         for (wrap, view) in pills.iter().zip(views) {
-            if let Some(pill) = wrap.first_child().and_downcast::<gtk::CenterBox>() {
+            if let Some(pill) = pill(wrap) {
                 self.name_pill(&pill, view);
             }
         }
@@ -306,6 +314,12 @@ impl Header {
         // the pill want more than its width, and the + button moves away.
         label.set_max_width_chars(chars * 11 / 13);
         pill.set_center_widget(Some(&label));
+        pill.set_start_widget(view.mark.map(mark_dot).as_ref());
+    }
+
+    #[cfg(test)]
+    pub fn is_collapsed(&self) -> bool {
+        self.collapsed.get()
     }
 
     /// How wide the strip wants to be.
@@ -478,6 +492,7 @@ impl Header {
         pill.set_valign(gtk::Align::Center);
         let label = gtk::Label::new(Some(&format!("{} tabs", ui.tab_count())));
         pill.set_center_widget(Some(&label));
+        mark_all(&pill, &ui.group_views());
         pill.set_can_focus(true);
 
         let click = gtk::GestureClick::new();
@@ -534,7 +549,10 @@ impl Header {
             choose.set_tooltip_text(Some(&view.tooltip));
             let label = tab_content(&view.title, 48);
             label.set_xalign(0.0);
-            choose.set_child(Some(&label));
+            let line = gtk::CenterBox::new();
+            line.set_start_widget(view.mark.map(mark_dot).as_ref());
+            line.set_center_widget(Some(&label));
+            choose.set_child(Some(&line));
             let weak_ui = Rc::downgrade(&ui);
             let weak_popover = popover.clone();
             choose.connect_clicked(move |_| {
@@ -692,6 +710,7 @@ impl Header {
         menu.append(&heading("Edit"));
         menu.append(&self.menu_item(&ui, "Copy", "terminal.copy", &popover));
         menu.append(&self.menu_item(&ui, "Paste", "terminal.paste", &popover));
+        menu.append(&self.menu_item(&ui, "Find Text…", "find.open", &popover));
 
         menu.append(&rule());
         menu.append(&heading("Command"));
@@ -1192,6 +1211,27 @@ pub(crate) fn tab_content(title: &str, max_chars: i32) -> gtk::Label {
         .build();
     label.set_valign(gtk::Align::Center);
     label
+}
+
+/// One pill stands for all of them, and so does its mark.
+fn mark_all(pill: &gtk::CenterBox, views: &[GroupView]) {
+    let mark = views.iter().filter_map(|view| view.mark).max();
+    pill.set_start_widget(mark.map(mark_dot).as_ref());
+}
+
+/// The dot that says something happened in a tab.
+pub(crate) fn mark_dot(mark: Mark) -> gtk::Box {
+    let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    dot.add_css_class("gl-mark");
+    dot.add_css_class(match mark {
+        Mark::Done => "done",
+        Mark::Failed => "failed",
+        Mark::Wants => "wants",
+    });
+    dot.set_valign(gtk::Align::Center);
+    dot.set_tooltip_text(Some(mark.says()));
+    dot.update_property(&[gtk::accessible::Property::Label(mark.says())]);
+    dot
 }
 
 fn set_slide(widget: &gtk::Widget, offset: f64) {

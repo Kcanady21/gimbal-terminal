@@ -39,12 +39,13 @@ pub struct Lists {
 }
 
 impl Lists {
-    /// Add one list, behind those that are waiting.
-    pub fn add(&mut self, commands: impl IntoIterator<Item = String>) {
+    /// Add one list, behind those that are waiting. Gives its number.
+    pub fn add(&mut self, commands: impl IntoIterator<Item = String>) -> u64 {
         self.lists += 1;
         let list = self.lists;
         self.waiting
             .extend(commands.into_iter().map(|command| (list, command)));
+        list
     }
 
     /// The next command, which the shell gets now.
@@ -53,6 +54,16 @@ impl Lists {
         let command = next.1.clone();
         self.sent = Some(next);
         Some(command)
+    }
+
+    /// Which list the command is in that the shell has.
+    pub fn sent_list(&self) -> Option<u64> {
+        self.sent.as_ref().map(|(list, _)| *list)
+    }
+
+    /// Which list the next command is in.
+    pub fn next_list(&self) -> Option<u64> {
+        self.waiting.front().map(|(list, _)| *list)
     }
 
     /// How many are still to come.
@@ -70,6 +81,18 @@ impl Lists {
     pub fn now(&self) -> Option<&str> {
         let now = self.sent.as_ref().or(self.waiting.front());
         now.map(|(_, command)| command.as_str())
+    }
+
+    /// What hasn't ended yet, list by list, in the order it's run in.
+    pub fn left(&self) -> Vec<(u64, Vec<&str>)> {
+        let mut all: Vec<(u64, Vec<&str>)> = Vec::new();
+        for (list, command) in self.sent.iter().chain(&self.waiting) {
+            match all.last_mut().filter(|(last, _)| last == list) {
+                Some((_, commands)) => commands.push(command),
+                None => all.push((*list, vec![command])),
+            }
+        }
+        all
     }
 
     /// The command that was sent has ended. If its list stops there, this is
@@ -169,6 +192,20 @@ mod tests {
         // The end of the first one comes after that, and changes nothing.
         assert!(all.ended(Badly, true).is_empty());
         assert_eq!(all.send().as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn what_has_not_ended_is_told_by_its_list() {
+        let mut all = lists(&[&["a", "b", "c"], &["b"]]);
+        let left = |all: &Lists| format!("{:?}", all.left());
+        all.send();
+        assert_eq!(left(&all), r#"[(1, ["a", "b", "c"]), (2, ["b"])]"#);
+        all.ended(Well, true);
+        all.send();
+        assert_eq!(left(&all), r#"[(1, ["b", "c"]), (2, ["b"])]"#);
+        all.ended(Badly, true);
+        assert_eq!(left(&all), r#"[(2, ["b"])]"#);
+        assert_eq!(Lists::default().left(), []);
     }
 
     #[test]

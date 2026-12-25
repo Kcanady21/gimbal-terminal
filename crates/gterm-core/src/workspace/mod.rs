@@ -135,6 +135,73 @@ impl Group {
     }
 }
 
+/// A group as it is kept for the next start. `T` is a tab in the model, and in the
+/// file what is known about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedGroup<T> {
+    pub name: Option<String>,
+    pub number: u32,
+    /// In the order of the columns, each from top to bottom.
+    pub tabs: Vec<T>,
+    /// How many of them each column has.
+    pub columns: Vec<usize>,
+    pub heights: Vec<Heights>,
+    pub widths: Vec<Width>,
+    /// The tab that had the focus last.
+    pub focused: usize,
+}
+
+impl<T> SavedGroup<T> {
+    /// The same group, with something else for each tab.
+    pub fn map<U>(self, change: impl FnMut(T) -> U) -> SavedGroup<U> {
+        SavedGroup {
+            name: self.name,
+            number: self.number,
+            tabs: self.tabs.into_iter().map(change).collect(),
+            columns: self.columns,
+            heights: self.heights,
+            widths: self.widths,
+            focused: self.focused,
+        }
+    }
+}
+
+impl SavedGroup<TabId> {
+    /// The columns, if they hold just these tabs, and their sizes. A size that can't
+    /// be meant is the default.
+    fn layout(&self) -> Option<SplitLayout> {
+        let fits = self.columns.len() >= 2
+            && !self.columns.contains(&0)
+            && self.columns.iter().sum::<usize>() == self.tabs.len();
+        if !fits {
+            return None;
+        }
+        let mut tabs = self.tabs.iter().copied();
+        let columns = self.columns.iter();
+        let columns: Columns = columns
+            .map(|count| tabs.by_ref().take(*count).collect())
+            .collect();
+        let heights = columns.iter().enumerate().map(|(index, column)| {
+            let saved = self.heights.get(index).filter(|heights| match heights {
+                Heights::Default => true,
+                Heights::Hand(all) => all.len() == column.len() && all.iter().all(|it| *it > 0),
+            });
+            saved.cloned().unwrap_or_default()
+        });
+        let widths = (0..columns.len()).map(|index| {
+            let saved = self.widths.get(index).copied();
+            saved
+                .filter(|width| !matches!(width, Width::Hand(..=0)))
+                .unwrap_or_default()
+        });
+        Some(SplitLayout {
+            heights: heights.collect(),
+            widths: widths.collect(),
+            columns,
+        })
+    }
+}
+
 /// One window: its strip, its groups, its focused tab and its pill selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Window {
@@ -221,6 +288,77 @@ impl Window {
             recent: BTreeMap::new(),
             next_group: 1,
         }
+    }
+
+    /// All of it, to be made again with [`Self::restored`]: the groups in the order of
+    /// the strip, and which of them shows.
+    pub fn saved(&self) -> (Vec<SavedGroup<TabId>>, usize) {
+        let groups = self.pills.iter().filter_map(|pill| self.groups.get(pill));
+        let groups = groups.map(|group| {
+            let focused = if group.tabs.contains(&self.focused_tab) {
+                Some(&self.focused_tab)
+            } else {
+                self.recent.get(&group.id)
+            };
+            let at = group.tabs.iter().position(|tab| Some(tab) == focused);
+            SavedGroup {
+                name: group.name.clone(),
+                number: group.number,
+                tabs: group.tabs.clone(),
+                columns: column_counts(&group.layout.columns),
+                heights: group.layout.heights.clone(),
+                widths: group.layout.widths.clone(),
+                focused: at.unwrap_or(0),
+            }
+        });
+        (groups.collect(), self.focused_pill_index().unwrap_or(0))
+    }
+
+    /// The window that was saved like this. What doesn't fit together in it gets its
+    /// default. None if there is no tab.
+    pub fn restored(saved: Vec<SavedGroup<TabId>>, focused: usize) -> Option<Self> {
+        let mut shows = None;
+        let mut window: Option<Self> = None;
+        for (index, saved) in saved.into_iter().enumerate() {
+            let layout = saved.layout();
+            let tab = saved.tabs.get(saved.focused).or(saved.tabs.first());
+            let Some(tab) = tab.copied() else {
+                continue;
+            };
+            let window = window.get_or_insert_with(|| Self {
+                pills: Vec::new(),
+                groups: BTreeMap::new(),
+                focused_tab: tab,
+                selection: Selection::new(0),
+                recent: BTreeMap::new(),
+                next_group: 0,
+            });
+            let id = window.take_group_id();
+            let mut group = Group::new(id, saved.number, saved.tabs);
+            if let Some(layout) = layout {
+                group.layout = layout;
+                reorder_tabs(&mut group);
+            }
+            let is_taken = window
+                .groups
+                .values()
+                .any(|other| other.is_split() && other.number == group.number);
+            if group.number == 0 || (group.is_split() && is_taken) {
+                group.number = window.free_group_number();
+            }
+            group.name = saved.name;
+            window.pills.push(id);
+            window.groups.insert(id, group);
+            window.recent.insert(id, tab);
+            if index == focused {
+                shows = Some(tab);
+            }
+        }
+        let mut window = window?;
+        window.selection = Selection::new(window.pills.len());
+        window.focused_tab = shows.unwrap_or(window.focused_tab);
+        window.selection.anchor = window.focused_pill_index().unwrap_or(0);
+        Some(window)
     }
 
     fn take_group_id(&mut self) -> GroupId {
@@ -460,11 +598,8 @@ impl Window {
                 reorder_tabs(group);
             }
         }
-        if !target_was_split && self.groups[&target].is_split() {
-            let number = self.free_group_number_excluding(Some(target));
-            if let Some(group) = self.groups.get_mut(&target) {
-                group.number = number;
-            }
+        if !target_was_split {
+            self.became_split(target);
         }
         self.focused_tab = tab;
         self.selection = Selection::new(self.pills.len());
@@ -578,9 +713,18 @@ impl Window {
         }
     }
 
+    /// This group was a single tab. Now it shows its number, so that has to be its own.
+    fn became_split(&mut self, id: GroupId) {
+        let number = self.free_group_number_excluding(Some(id));
+        if let Some(group) = self.groups.get_mut(&id) {
+            group.number = number;
+        }
+    }
+
     /// Add a tile to `group`'s shortest column.
-    pub fn add_tile(&mut self, group: GroupId, tab: TabId) -> usize {
-        let group = self.groups.get_mut(&group).expect("the group exists");
+    pub fn add_tile(&mut self, id: GroupId, tab: TabId) -> usize {
+        let group = self.groups.get_mut(&id).expect("the group exists");
+        let was_split = group.is_split();
         let old = group.layout.columns.clone();
         let column = if group.tabs.is_empty() {
             group.layout.columns = vec![vec![tab]];
@@ -600,6 +744,9 @@ impl Window {
             &group.layout.columns,
         );
         reorder_tabs(group);
+        if !was_split {
+            self.became_split(id);
+        }
         column
     }
 
@@ -639,6 +786,7 @@ impl Window {
             AddColumn::NewTab => new_tab.ok_or(WorkspaceError::NoSuchTab(self.focused_tab))?,
         };
         let group = self.groups.get_mut(&group_id).expect("the group exists");
+        let was_split = group.is_split();
         let old = group.layout.columns.clone();
         let new = add_column(&old, tile);
         group.tabs.push(tile);
@@ -646,6 +794,9 @@ impl Window {
         group.layout.widths = vec![Width::Default; new.len()];
         group.layout.columns = new;
         reorder_tabs(group);
+        if !was_split {
+            self.became_split(group_id);
+        }
         if plan == AddColumn::NewTab {
             self.focused_tab = tile;
         }

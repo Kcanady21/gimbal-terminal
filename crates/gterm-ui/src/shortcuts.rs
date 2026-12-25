@@ -173,6 +173,12 @@ pub const NAMES: &[(&str, &str)] = &[
     ("tab.close", "Close the pane or tab"),
     ("tab.next", "Next tab"),
     ("tab.previous", "Previous tab"),
+    (
+        "tab.bring-back-next",
+        "Bring back my tabs at the next start, or not",
+    ),
+    ("find.open", "Find text in all tabs"),
+    ("find.open-from-box", "Find text, from the command box"),
     ("terminal.copy", "Copy"),
     ("terminal.paste", "Paste"),
     (
@@ -189,6 +195,16 @@ pub const NAMES: &[(&str, &str)] = &[
         "Suggest from the history, or not",
     ),
     ("terminal.explanations-next", "Explain commands, or not"),
+    (
+        "terminal.notify-after-next",
+        "Tell me when a command ends, or not",
+    ),
+    (
+        "terminal.program-calls-next",
+        "Let programs ask for me, or not",
+    ),
+    ("link.open", "Open the link under the pointer"),
+    ("link.copy", "Copy the link under the pointer"),
     ("snippet.save", "Save the command as a snippet"),
     ("snippet.new", "New snippet"),
     (
@@ -305,7 +321,7 @@ pub fn group_for(command: &str) -> Group {
     match area {
         "tab" => Group::Tabs,
         "group" | "split" => Group::Panes,
-        "terminal" | "snippet" => Group::Terminal,
+        "terminal" | "snippet" | "find" | "link" => Group::Terminal,
         "block" => Group::Blocks,
         "view" => Group::View,
         _ => Group::App,

@@ -2,11 +2,13 @@
 //! Gimbal Terminal: the GTK4 + libadwaita front end.
 
 mod app;
+mod ask;
 mod header;
 mod help;
 mod log;
 mod look;
 mod platform;
+mod rows;
 mod settings;
 mod shortcuts;
 mod snippets;
@@ -17,6 +19,7 @@ mod window;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
+use std::path::Path;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -59,11 +62,19 @@ fn main() -> glib::ExitCode {
             return glib::ExitCode::FAILURE;
         }
     };
+    let here = std::env::current_dir().ok();
+    let folder = cli::start_folder(line.folder.as_deref(), here.as_deref(), &glib::home_dir());
+    if line.folder.is_some()
+        && let Err(error) = cli::check_folder(&folder)
+    {
+        eprintln!("{error}");
+        return glib::ExitCode::new(2);
+    }
     log::start();
     log::install_panic_hook();
     log::install_glib_writer();
-    if line.program.is_some() {
-        return run_program(line, library);
+    if let Some(arguments) = line.program {
+        return run_program(arguments, &folder, library);
     }
 
     let application = adw::Application::builder()
@@ -83,23 +94,14 @@ fn main() -> glib::ExitCode {
 /// `-e`: a window for one program, in a process of its own. Whoever started it
 /// waits for this program, and not for windows of an app that was running
 /// already, or that is used for others in the meantime.
-fn run_program(line: CommandLine, library: String) -> glib::ExitCode {
-    let here = std::env::current_dir().ok();
-    let folder = match cli::start_folder(line.folder.as_deref(), here.as_deref(), &glib::home_dir())
-    {
-        Ok(folder) => folder,
-        Err(error) => {
-            eprintln!("{error}");
-            return glib::ExitCode::new(2);
-        }
-    };
+fn run_program(arguments: Vec<OsString>, folder: &Path, library: String) -> glib::ExitCode {
     let exit = Rc::new(Cell::new(None));
     let start = Start {
-        folder,
         program: Some(Program {
-            arguments: line.program.unwrap_or_default(),
+            arguments,
             exit: exit.clone(),
         }),
+        ..Start::shell(folder)
     };
     let application = adw::Application::builder()
         .application_id(gterm_core::APP_ID)
@@ -132,24 +134,24 @@ fn state_for(application: &adw::Application) -> Rc<app::State> {
     })
 }
 
-/// Every start, the first one and those a running app hears about, opens a
-/// window.
+/// Every start: the first one, and those a running app hears about. Whether the folder
+/// is there has been looked at by then.
 fn command_line(
     application: &adw::Application,
     command_line: &gio::ApplicationCommandLine,
 ) -> glib::ExitCode {
     // GApplication passes the caller's whole argv, program name included.
     let args: Vec<OsString> = command_line.arguments().into_iter().skip(1).collect();
-    let folder = cli::parse(&args).and_then(|line| {
-        cli::start_folder(
-            line.folder.as_deref(),
-            command_line.cwd().as_deref(),
-            &glib::home_dir(),
-        )
-    });
-    match folder {
-        Ok(folder) => {
-            state_for(application).new_window(Start::shell(&folder));
+    match cli::parse(&args) {
+        Ok(line) => {
+            let home = glib::home_dir();
+            let here = command_line.cwd();
+            let folder = cli::start_folder(line.folder.as_deref(), here.as_deref(), &home);
+            // The desktop starts it at home, and means no folder. Its name for that can
+            // be another than the real one.
+            let is_home =
+                folder == home || std::fs::canonicalize(home).is_ok_and(|it| it == folder);
+            state_for(application).start(&folder, line.folder.is_some() || !is_home);
             glib::ExitCode::SUCCESS
         }
         Err(error) => {

@@ -17,7 +17,9 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk, pango};
 
+use gterm_core::news::duration;
 use gterm_engine::blocks::{Block, Kind};
+use gterm_engine::select::Cell as At;
 use gterm_engine::session::Session;
 use gterm_engine::vt::{
     Colors, Cursor, CursorShape, Ink, RowId, Run, Size, Style, Terminal, Underline,
@@ -30,6 +32,7 @@ use crate::look::terminal::Inks;
 use crate::look::tokens::{GAP_S, LINE_MID, LINE_THIN, scaled};
 
 pub mod blocks;
+pub mod place;
 mod select;
 
 type OnKeyFrame = Box<dyn Fn(Instant)>;
@@ -147,6 +150,9 @@ mod imp {
         /// Runs after the blocks have been given their places.
         pub on_arranged: RefCell<Option<Box<dyn Fn()>>>,
         pub selection: select::Selection,
+        /// What is underlined, because it can be opened: a block, and the first and the
+        /// last cell.
+        pub link: Cell<Option<(u64, At, At)>>,
         pub arranging: Cell<bool>,
         /// What an input method has not finished yet.
         pub preedit: RefCell<String>,
@@ -185,6 +191,7 @@ mod imp {
                 newest_on_top: Cell::default(),
                 on_arranged: RefCell::default(),
                 selection: select::Selection::default(),
+                link: Cell::default(),
                 arranging: Cell::default(),
                 preedit: RefCell::default(),
                 cursor_at: Cell::default(),
@@ -896,6 +903,26 @@ impl Output {
         picture.drawn();
         drop(all);
 
+        if let Some((_, from, to)) = self.imp().link.get().filter(|it| it.0 == block.id) {
+            let line = self.on_pixel(f64::from(scaled(LINE_THIN, self.imp().scale.get())));
+            let columns = block.screen.size().cols;
+            for row in from.row.max(rows.start)..(to.row + 1).min(rows.end) {
+                let first = if row == from.row { from.column } else { 0 };
+                let last = if row == to.row {
+                    to.column + 1
+                } else {
+                    columns
+                };
+                let under = rect(
+                    sizes.pad + f64::from(first) * sizes.cell_width,
+                    y_of(row) + sizes.cell_height - line,
+                    f64::from(last.saturating_sub(first)) * sizes.cell_width,
+                    line,
+                );
+                snapshot.append_color(&rgba(self.inks().accent, 1.0), &under);
+            }
+        }
+
         if let (Some(cursor), Some((index, runs))) = (cursor, under_cursor) {
             snapshot.save();
             snapshot.translate(&point(sizes.pad, y_of(index)));
@@ -1216,18 +1243,6 @@ fn folded(rows: usize) -> String {
     }
 }
 
-/// A time as a person would say it.
-fn duration(time: Duration) -> String {
-    let seconds = time.as_secs();
-    match seconds {
-        0 => format!("{} ms", time.as_millis()),
-        1..60 if time.subsec_millis() >= 50 => format!("{:.1} s", time.as_secs_f64()),
-        1..60 => format!("{seconds} s"),
-        60..3600 => format!("{} min {} s", seconds / 60, seconds % 60),
-        _ => format!("{} h {} min", seconds / 3600, seconds / 60 % 60),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1242,17 +1257,6 @@ mod tests {
         );
         assert_eq!(one_line("\n\necho\thi\n"), "echo hi");
         assert_eq!(one_line(""), "");
-    }
-
-    #[test]
-    fn times_read_as_a_person_would_say_them() {
-        let ms = |ms: u64| duration(Duration::from_millis(ms));
-        assert_eq!(ms(0), "0 ms");
-        assert_eq!(ms(340), "340 ms");
-        assert_eq!(ms(1000), "1 s");
-        assert_eq!(ms(3420), "3.4 s");
-        assert_eq!(ms(125_000), "2 min 5 s");
-        assert_eq!(ms(3_780_000), "1 h 3 min");
     }
 
     fn colors() -> Colors {

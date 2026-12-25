@@ -16,8 +16,8 @@ use gterm_core::snippets::{Part, Snippet, parts, plain};
 
 use crate::look::tokens::{FINDER_W, GAP_M, GAP_S, scaled};
 
-use super::rows::{Row, Rows, Shape};
 use super::*;
+use crate::rows::{Row, Rows, Shape};
 
 pub struct Finder {
     pub panel: gtk::Box,
@@ -607,7 +607,7 @@ impl TerminalTile {
             let command = if is_builtin { "help -m" } else { "man" };
             let name = quoted(&name, Quote::None, true);
             tile.output.back_to_newest();
-            tile.run_list(vec![format!("{command} {name}")]);
+            tile.run_list(vec![format!("{command} {name}")], None);
         });
     }
 }
@@ -642,7 +642,7 @@ fn when_and_where(earlier: &Earlier, now: SystemTime) -> String {
 }
 
 /// A time as a person would say it.
-fn when(time: u64, now: SystemTime) -> Option<String> {
+pub(super) fn when(time: u64, now: SystemTime) -> Option<String> {
     if time == 0 {
         return None;
     }

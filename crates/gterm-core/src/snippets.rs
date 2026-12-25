@@ -6,13 +6,13 @@
 //! part of the command itself are written `\{\{` and `\}\}`.
 
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use toml_edit::{ArrayOfTables, Item, Table, value};
 
 use crate::config::read_document;
+use crate::files;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snippet {
@@ -140,19 +140,7 @@ fn change(path: &Path, change: impl FnOnce(&mut ArrayOfTables)) -> io::Result<()
         return Err(io::Error::other("`snippet` is something else in this file"));
     };
     change(tables);
-    if let Some(folder) = path.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    // Beside it, and then in its place, so there is always a whole one.
-    let beside = path.with_extension("toml.new");
-    let _ = fs::remove_file(&beside);
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&beside)?
-        .write_all(document.to_string().as_bytes())?;
-    fs::rename(&beside, path)
+    files::replace(path, &document.to_string())
 }
 
 /// Add one, or put it in place of `old`, which has to be there still.

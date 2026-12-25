@@ -15,6 +15,7 @@ use sourceview5::prelude::*;
 
 use super::input::is_ctrl_c;
 use super::*;
+use crate::ask::{Answer, ask};
 use gterm_core::history::to_keep;
 use gterm_engine::shell;
 use gterm_engine::split::{Written, split};
@@ -358,26 +359,22 @@ impl TerminalTile {
             return;
         }
         self.below.reading.set(Some(Instant::now()));
-        let (to_window, from_bash) = async_channel::bounded(1);
         let asked = text.clone();
-        let started = std::thread::Builder::new()
-            .name("terminal-split".into())
-            .spawn(move || {
-                let bash = shell::program(std::env::var_os("SHELL"));
-                let _ = to_window.send_blocking(split(&bash, &asked));
-            });
-        if started.is_err() {
-            self.text_was_read(&text, Written::Commands(vec![text.clone()]));
-            return;
-        }
-        let end = Instant::now() + READ_NOW;
-        while Instant::now() < end {
-            if let Ok(written) = from_bash.try_recv() {
+        let answer = ask("terminal-split", READ_NOW, move || {
+            let bash = shell::program(std::env::var_os("SHELL"));
+            split(&bash, &asked)
+        });
+        let from_bash = match answer {
+            Ok(Answer::Later(from_bash)) => from_bash,
+            Ok(Answer::Now(written)) => {
                 self.text_was_read(&text, written);
                 return;
             }
-            std::thread::sleep(Duration::from_micros(50));
-        }
+            Err(_) => {
+                self.text_was_read(&text, Written::Commands(vec![text.clone()]));
+                return;
+            }
+        };
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let written = from_bash.recv().await;
@@ -455,17 +452,24 @@ impl TerminalTile {
             buffer.end_user_action();
         }
         self.completion.close();
-        self.remember(&to_keep(text, &commands));
+        let kept = self.remember(&to_keep(text, &commands));
         self.output.mark(None);
         self.output.follow();
-        self.run_list(commands);
+        self.run_list(commands, kept);
     }
 
-    /// Run these one after the other, behind what waits already.
-    pub(super) fn run_list(self: &Rc<Self>, commands: Vec<String>) {
+    /// Run these one after the other, behind what waits already. The history has them
+    /// as this text.
+    pub(super) fn run_list(self: &Rc<Self>, commands: Vec<String>, kept: Option<Earlier>) {
         self.below.say_nothing();
         self.given_away.set(false);
-        self.lists.borrow_mut().add(commands);
+        let list = self.lists.borrow_mut().add(commands);
+        self.texts
+            .borrow_mut()
+            .extend(kept.map(|text| (list, text)));
+        if self.lists.borrow().is_sent() {
+            self.notify(Notice::Waits);
+        }
         self.show_waiting();
         self.run_next();
     }
@@ -488,6 +492,7 @@ impl TerminalTile {
             }
             let next = self.lists.borrow_mut().send();
             if let Some(text) = next {
+                self.count_command();
                 session.borrow_mut().run(&text);
             }
             self.show_waiting();
@@ -533,7 +538,11 @@ impl TerminalTile {
     fn command_ended(&self) {
         let how = self.ended.take().unwrap_or(Ended::Well);
         let stop = self.shared.stop_if_one_fails.get();
+        let list = self.lists.borrow().sent_list();
         let left = self.lists.borrow_mut().ended(how, stop);
+        if list.is_some() && self.lists.borrow().next_list() != list {
+            self.run_is_over(how, left.len().saturating_sub(1));
+        }
         self.show_waiting();
         if self.lists.borrow().waiting() == 0 {
             self.keyboard_to_box();
@@ -588,19 +597,21 @@ impl TerminalTile {
 
     // ----- earlier commands -----------------------------------------------
 
-    /// Keep a text to come back to.
-    pub(super) fn remember(&self, text: &str) {
+    /// Keep a text to come back to. Gives it as the history has it, if it does.
+    pub(super) fn remember(&self, text: &str) -> Option<Earlier> {
         self.walk.take();
         let kept =
             self.shared
                 .history
                 .borrow_mut()
                 .add(text, &self.current_folder(), SystemTime::now());
-        match kept {
-            Ok(Some(text)) => self.own_commands.borrow_mut().push(text),
-            Ok(None) => {}
-            Err(error) => crate::log!("history", "cannot write it: {error}"),
-        }
+        let kept = kept.unwrap_or_else(|error| {
+            crate::log!("history", "cannot write it: {error}");
+            None
+        });
+        let text = kept.iter().map(|kept| kept.command.clone());
+        self.own_commands.borrow_mut().extend(text);
+        kept
     }
 
     /// Put the command before this one in the box, or, not `back`, the one

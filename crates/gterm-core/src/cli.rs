@@ -11,7 +11,8 @@ Usage:
   gimbal-terminal [OPTION…] [FOLDER]
   gimbal-terminal [FOLDER] -e PROGRAM [ARGUMENT…]
 
-  Opens a window with a terminal in FOLDER, or in the folder you are in.
+  Opens a window with a terminal in FOLDER, or in the folder you are in. The
+  first start also brings back what was open before.
 
 Options:
   -e PROGRAM …       Run this program in the window instead of a shell. The
@@ -92,18 +93,16 @@ pub fn parse(args: &[OsString]) -> Result<CommandLine, Error> {
 
 /// Where the first terminal starts. `here` is the folder the command was
 /// given in. Started from the desktop that can be `/`, which nobody means.
-pub fn start_folder(
-    folder: Option<&Path>,
-    here: Option<&Path>,
-    home: &Path,
-) -> Result<PathBuf, Error> {
+pub fn start_folder(folder: Option<&Path>, here: Option<&Path>, home: &Path) -> PathBuf {
     let base = here.filter(|here| *here != Path::new("/")).unwrap_or(home);
-    let Some(folder) = folder else {
-        return Ok(base.to_path_buf());
-    };
-    let folder = base.join(folder);
+    folder.map_or_else(|| base.to_path_buf(), |folder| base.join(folder))
+}
+
+/// Whether there is the folder that was asked for. This can take minutes on a server
+/// that is gone, so a running app leaves it to the one that was started.
+pub fn check_folder(folder: &Path) -> Result<(), Error> {
     if folder.is_dir() {
-        Ok(folder)
+        Ok(())
     } else {
         Err(Error(format!("{} is not a folder", folder.display())))
     }
@@ -153,13 +152,15 @@ mod tests {
         let start = |folder: Option<&str>, here: Option<&str>| {
             start_folder(folder.map(Path::new), here.map(Path::new), &home)
         };
-        assert_eq!(start(None, Some("/usr")), Ok("/usr".into()));
-        assert_eq!(start(None, Some("/")), Ok(home.clone()));
-        assert_eq!(start(None, None), Ok(home.clone()));
-        assert_eq!(start(Some("/usr"), None), Ok("/usr".into()));
-        assert_eq!(start(Some("bin"), Some("/usr")), Ok("/usr/bin".into()));
-        let error = start(Some("no-such-folder"), Some("/usr")).unwrap_err();
+        assert_eq!(start(None, Some("/usr")), Path::new("/usr"));
+        assert_eq!(start(None, Some("/")), home);
+        assert_eq!(start(None, None), home);
+        assert_eq!(start(Some("/usr"), None), Path::new("/usr"));
+        assert_eq!(start(Some("bin"), Some("/usr")), Path::new("/usr/bin"));
+        let missing = start(Some("no-such-folder"), Some("/usr"));
+        let error = check_folder(&missing).unwrap_err();
         assert_eq!(error.to_string(), "/usr/no-such-folder is not a folder");
+        assert_eq!(check_folder(&home), Ok(()));
     }
 
     #[test]

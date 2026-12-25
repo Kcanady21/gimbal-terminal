@@ -132,6 +132,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "find.open",
+        summary: "Find text in all tabs.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "find.open-from-box",
+        summary: "Find text in all tabs, from the command box.",
+        args: &[],
+    },
+    CommandSpec {
         name: "tab.new",
         summary: "Open a terminal in a tab of its own.",
         args: &[],
@@ -233,6 +243,58 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "terminal.explanations-next",
         summary: "Explain the command being written, or not.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "terminal.notify-after",
+        summary: "Choose how long a command runs before its end is told, or never.",
+        args: &[ArgSpec {
+            name: "value",
+            kind: ArgKind::Choice(crate::config::NOTIFY_AFTER),
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "terminal.notify-after-next",
+        summary: "Tell of the end of a command after another time, or never.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "terminal.program-calls",
+        summary: "Choose whether a program can ask for you.",
+        args: &[ArgSpec {
+            name: "value",
+            kind: ArgKind::Choice(crate::config::ON_OFF),
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "terminal.program-calls-next",
+        summary: "Let programs ask for you, or not.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "link.open",
+        summary: "Open the address, file or folder under the pointer.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "link.copy",
+        summary: "Copy the address or the path under the pointer.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "tab.bring-back",
+        summary: "Choose whether the next start opens what is open now.",
+        args: &[ArgSpec {
+            name: "value",
+            kind: ArgKind::Choice(crate::config::ON_OFF),
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "tab.bring-back-next",
+        summary: "Bring back the tabs at the next start, or not.",
         args: &[],
     },
     CommandSpec {
@@ -606,6 +668,7 @@ pub fn is_for_the_box(name: &str) -> bool {
             | "terminal.find-command"
             | "terminal.help"
             | "terminal.manual"
+            | "find.open-from-box"
     )
 }
 

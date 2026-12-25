@@ -75,7 +75,7 @@ impl Terminal {
         NonNull::new(raw).map(Mark)
     }
 
-    fn at(&self, cell: Cell) -> Option<sys::GridRef> {
+    pub(crate) fn at(&self, cell: Cell) -> Option<sys::GridRef> {
         let mut at = NOWHERE;
         // SAFETY: a live terminal.
         let result =
@@ -84,7 +84,7 @@ impl Terminal {
     }
 
     /// Its first and last cell.
-    fn ends(&self, selection: &sys::Selection) -> Option<(Cell, Cell)> {
+    pub(crate) fn ends(&self, selection: &sys::Selection) -> Option<(Cell, Cell)> {
         let cell = |at: &sys::GridRef| {
             let mut out = sys::Coordinate { x: 0, y: 0 };
             // SAFETY: a live terminal that has not changed since it gave `at`.
@@ -153,6 +153,16 @@ impl Terminal {
         }
     }
 
+    /// The text from one cell to another, both included. None if one of them is gone.
+    pub fn text_between(&self, from: Cell, to: Cell) -> Option<String> {
+        let selection = sys::Selection {
+            start: self.at(self.whole(from).0)?,
+            end: self.at(self.whole(to).1)?,
+            rectangle: false,
+        };
+        Some(self.format(false, true, Some(&selection)))
+    }
+
     /// Both cells of a wide character, if one is there.
     fn whole(&self, cell: Cell) -> (Cell, Cell) {
         let mut wide = 0i32;
@@ -188,6 +198,11 @@ impl Terminal {
         (result == sys::SUCCESS).then_some(selection)
     }
 
+    /// The first and the last cell that is selected.
+    pub fn selected_cells(&self) -> Option<(Cell, Cell)> {
+        self.selection().and_then(|selection| self.ends(&selection))
+    }
+
     /// What is selected, as text: wrapped lines rejoined, and no blanks at the
     /// ends of lines. None when nothing is.
     pub fn selected_text(&self) -> Option<String> {
@@ -201,7 +216,7 @@ const NOWHERE: sys::GridRef = sys::GridRef {
     x: 0,
     y: 0,
 };
-const NOTHING: sys::Selection = sys::Selection {
+pub(crate) const NOTHING: sys::Selection = sys::Selection {
     start: NOWHERE,
     end: NOWHERE,
     rectangle: false,

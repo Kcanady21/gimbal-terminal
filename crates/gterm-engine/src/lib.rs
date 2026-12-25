@@ -10,15 +10,18 @@
 //! - [`words`] asks the shell that waits what could come next, and [`help`] reads
 //!   manuals.
 //! - [`vt`] is one terminal and the picture drawn from it, and [`select`] what is
-//!   selected in it. [`keys`] and [`mouse`] turn what the person does into bytes.
-//!   All four stand on `sys`, the bindings to libghostty-vt.
+//!   selected in it. [`find`] looks for text in it, and [`links`] says what is written
+//!   at a place. [`keys`] and [`mouse`] turn what the person does into bytes. All six
+//!   stand on `sys`, the bindings to libghostty-vt.
 //!
-//! `unsafe` is allowed in those five and in `pty`, and nowhere else. No raw
-//! pointer leaves the crate.
+//! `unsafe` is allowed in those seven and in `pty`, and nowhere else. No raw pointer
+//! leaves the crate.
 
 pub mod blocks;
+pub mod find;
 pub mod help;
 pub mod keys;
+pub mod links;
 pub mod mouse;
 pub mod pty;
 pub mod select;

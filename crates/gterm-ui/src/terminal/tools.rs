@@ -134,6 +134,7 @@ impl TerminalTile {
                 if let Some(tile) = weak.upgrade() {
                     tile.tools.placing.set(false);
                     tile.tools_for(tile.tools.y.get());
+                    tile.look_for_link_again();
                 }
             });
         });
@@ -287,8 +288,8 @@ impl TerminalTile {
         let here = self.current_folder();
         if folder == here {
             self.output.back_to_newest();
-            self.remember(&command);
-            self.run_list(vec![command]);
+            let kept = self.remember(&command);
+            self.run_list(vec![command], kept);
             return;
         }
         self.bring_into_box(&command, command.chars().count());
@@ -304,7 +305,7 @@ impl TerminalTile {
 }
 
 /// A folder as a person writes it.
-pub(super) fn short(folder: &Path) -> String {
+pub fn short(folder: &Path) -> String {
     match folder.strip_prefix(glib::home_dir()) {
         Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
         Ok(rest) => format!("~/{}", rest.display()),

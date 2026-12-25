@@ -268,6 +268,24 @@ impl Output {
         self.queue_draw();
     }
 
+    /// Select these cells of a block, or its command.
+    pub(super) fn select_in(&self, id: u64, cells: Option<(At, At)>) {
+        self.mark(None);
+        self.deselect();
+        let Some(session) = self.session() else {
+            return;
+        };
+        if let Some(block) = block_mut(&mut session.borrow_mut(), id) {
+            block.screen.select(cells);
+            *self.selection().parts.borrow_mut() = vec![Part {
+                block: id,
+                heading: cells.is_none(),
+                whole: false,
+            }];
+        }
+        self.queue_draw();
+    }
+
     /// The selected text, with the commands between it.
     pub fn selected_text(&self) -> Option<String> {
         let session = self.session()?;
@@ -288,6 +306,69 @@ impl Output {
         }
         let text = texts.join("\n");
         (!text.is_empty()).then_some(text)
+    }
+
+    /// The first selected cell, and its block.
+    pub fn first_selected(&self) -> Option<(u64, At)> {
+        let block = self.selection().parts.borrow().first()?.block;
+        let session = self.session()?;
+        let session = session.borrow();
+        let blocks = session.blocks();
+        let index = blocks.binary_search_by_key(&block, |it| it.id).ok()?;
+        Some((block, blocks[index].screen.selected_cells()?.0))
+    }
+
+    /// The top and the bottom of the first selected row, in this widget.
+    #[cfg(test)]
+    pub fn where_selected(&self) -> Option<(f64, f64)> {
+        let (block, cell) = self.first_selected()?;
+        let session = self.session()?;
+        let session = session.borrow();
+        let blocks = session.blocks();
+        let index = blocks.binary_search_by_key(&block, |it| it.id).ok()?;
+        let place = *self.imp().stack.borrow().place(index)?;
+        let row = cell.row as f64;
+        let height = self.sizes().cell_height;
+        let top = place.rows_top + row * height - self.value();
+        Some((top, top + height))
+    }
+
+    /// Underline this, because it can be opened.
+    pub fn set_link(&self, link: Option<(u64, At, At)>) {
+        if self.imp().link.replace(link) != link {
+            self.queue_draw();
+        }
+    }
+
+    /// The cell at a point of this widget, with its block, if there is one.
+    pub fn cell_at(&self, x: f64, y: f64) -> Option<(u64, At)> {
+        let session = self.session()?;
+        let session = session.borrow();
+        let sizes = self.sizes();
+        let blocks = session.blocks();
+        let (index, top, rows) = if session.is_full_screen() {
+            let rows = usize::from(session.size().rows);
+            (blocks.len().checked_sub(1)?, sizes.pad, rows)
+        } else {
+            let stack = self.imp().stack.borrow();
+            let index = stack.block_at(y + self.value())?;
+            let place = stack.place(index)?;
+            (index, place.rows_top - self.value(), place.rows)
+        };
+        let block = blocks.get(index)?;
+        let column = (x - sizes.pad) / sizes.cell_width;
+        let row = (y - top) / sizes.cell_height;
+        let is_in = row >= 0.0
+            && column >= 0.0
+            && row < rows as f64
+            && column < f64::from(block.screen.size().cols);
+        is_in.then(|| {
+            let cell = At {
+                row: row as usize,
+                column: column as u16,
+            };
+            (block.id, cell)
+        })
     }
 
     /// What is under a point of this widget.

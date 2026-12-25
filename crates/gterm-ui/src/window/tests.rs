@@ -7,6 +7,10 @@ use super::*;
 use crate::terminal::tests::{pass, processes, wait};
 use gterm_core::command::{Caller, Invocation};
 
+mod finding;
+mod noticing;
+mod restarting;
+
 /// Numbers for the tests' applications and folders.
 fn next() -> u32 {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -176,7 +180,7 @@ fn a_new_tab_opens_in_the_same_folder_next_to_the_current_one() {
     third.run("mkdir gone && cd gone && rmdir ../gone");
     wait("the folder", || third.title() == "gone");
     rig.command("tab.new");
-    assert_eq!(rig.ready().current_folder(), glib::home_dir());
+    assert_eq!(rig.ready().current_folder(), std::env::temp_dir());
 }
 
 #[gtk::test]
@@ -520,6 +524,77 @@ fn a_new_name_leaves_the_pills_and_an_open_menu_alone() {
     assert!(menu.is_mapped());
 }
 
+/// The buttons in a widget, by what they say.
+fn buttons(widget: &gtk::Widget) -> Vec<(String, gtk::Button)> {
+    let mut found = Vec::new();
+    if let Some(button) = widget.downcast_ref::<gtk::Button>()
+        && let Some(label) = button.child().and_downcast::<gtk::Label>()
+    {
+        found.push((label.text().to_string(), button.clone()));
+    }
+    let mut child = widget.first_child();
+    while let Some(it) = child {
+        found.extend(buttons(&it));
+        child = it.next_sibling();
+    }
+    found
+}
+
+#[gtk::test]
+fn the_menu_of_the_output_has_the_link_under_it() {
+    use crate::terminal::links::Leads;
+
+    let rig = Rig::new();
+    let terminal = rig.ready();
+    terminal.run("echo src https://example.org");
+    wait("it", || {
+        terminal.block_ids().len() == 1 && terminal.is_ready()
+    });
+    let output = terminal.output_widget();
+    let menu_at = |column: usize| {
+        let (x, y) = terminal.point_on(0, 0, column);
+        rig.ui
+            .terminal_menu(rig.ui.focused_id(), x as i32, y as i32);
+        let menu = || output.last_child().and_downcast::<gtk::Popover>();
+        wait("the menu", || menu().is_some_and(|menu| menu.is_mapped()));
+        menu().expect("a menu")
+    };
+    let labels = |menu: &gtk::Popover| -> Vec<String> {
+        let all = buttons(menu.upcast_ref()).into_iter();
+        all.map(|(label, _)| label).take(2).collect()
+    };
+    let click = |menu: &gtk::Popover, name: &str| {
+        let all = buttons(menu.upcast_ref());
+        let (_, button) = all.iter().find(|(label, _)| label == name).expect("it");
+        button.emit_clicked();
+        wait("no menu", || menu.parent().is_none());
+    };
+    let opened = &rig.ui.state().shared.opened;
+    let menu = menu_at(1);
+    assert_eq!(labels(&menu), ["Open Folder", "Copy Path"]);
+    click(&menu, "Open Folder");
+    wait("it", || !opened.borrow().is_empty());
+    assert_eq!(opened.take(), [Leads::Folder(rig.folder.join("src"))]);
+    let menu = menu_at(8);
+    assert_eq!(labels(&menu), ["Open Link", "Copy Link"]);
+    click(&menu, "Copy Link");
+    let clipboard = output.clipboard();
+    let is_copied = || {
+        let content = clipboard.content();
+        let text = content.and_then(|it| it.value(glib::Type::STRING).ok());
+        text.and_then(|it| it.get::<String>().ok()).as_deref() == Some("https://example.org")
+    };
+    wait("the copy", is_copied);
+    let menu = menu_at(3);
+    assert_eq!(labels(&menu), ["Copy", "Paste"], "there is a blank");
+    menu.popdown();
+    wait("no menu", || menu.parent().is_none());
+    // As a shortcut, with the pointer nowhere near.
+    rig.command("link.open");
+    pass(Duration::from_millis(50));
+    assert!(opened.borrow().is_empty());
+}
+
 #[gtk::test]
 fn groups_can_be_named_and_joined() {
     let rig = Rig::new();
@@ -617,6 +692,19 @@ fn the_menus_and_the_settings_open() {
 }
 
 #[test]
+fn a_key_like_ctrl_counts_as_soon_as_it_is_pressed() {
+    let none = gdk::ModifierType::empty();
+    let ctrl = gdk::ModifierType::CONTROL_MASK;
+    let both = ctrl | gdk::ModifierType::SHIFT_MASK;
+    let after = |key, pressed, before| held_after(key, pressed, before);
+    assert_eq!(after(gdk::Key::Control_L, true, none), ctrl);
+    assert_eq!(after(gdk::Key::Shift_R, true, ctrl), both);
+    assert_eq!(after(gdk::Key::Shift_L, false, both), ctrl);
+    assert_eq!(after(gdk::Key::Control_R, false, ctrl), none);
+    assert_eq!(after(gdk::Key::c, true, ctrl), ctrl);
+}
+
+#[test]
 fn the_question_names_what_runs() {
     assert_eq!(
         running_body(&["vim notes".to_string()]),
@@ -684,8 +772,8 @@ fn a_window_for_a_program_goes_when_that_ends_well() {
             exit: exit.clone(),
         };
         let start = Start {
-            folder: rig.folder.clone(),
             program: Some(program),
+            ..Start::shell(&rig.folder)
         };
         (state.new_window(start), exit)
     };

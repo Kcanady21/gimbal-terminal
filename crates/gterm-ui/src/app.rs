@@ -5,13 +5,15 @@
 //! Menus, buttons and shortcuts all go through [`State::dispatch`], with the
 //! names in `gterm_core::command`.
 
+mod tabs;
+
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
-use gtk::{gdk, gio};
+use gtk::{gdk, gio, glib};
 
 use crate::help::{self, Help};
 use crate::look::Look;
@@ -22,13 +24,14 @@ use gterm_core::command::{self, ArgValue, Caller, Invocation};
 use gterm_core::config::{
     self, Config, DEFAULT_OPACITY, DEFAULT_SCALE, DEFAULT_SPLIT_GAP, DEFAULT_TEXT_ZOOM,
     DEFAULT_UI_TEXT_SIZE, MAX_OPACITY, MAX_SCALE, MAX_SPLIT_GAP, MAX_TEXT_ZOOM, MAX_UI_TEXT_SIZE,
-    MIN_OPACITY, MIN_SCALE, MIN_TEXT_ZOOM, MIN_UI_TEXT_SIZE, NEWEST_BLOCK, ON_OFF, READING_COLORS,
-    SPLIT_GAP_STEP, TitleBarMode, WHEN_ONE_FAILS,
+    MIN_OPACITY, MIN_SCALE, MIN_TEXT_ZOOM, MIN_UI_TEXT_SIZE, NEWEST_BLOCK, NOTIFY_AFTER, ON_OFF,
+    READING_COLORS, SPLIT_GAP_STEP, TitleBarMode, WHEN_ONE_FAILS,
 };
 use gterm_core::desktop_keys::{self, KeyBind};
 use gterm_core::history::{self, History};
+use gterm_core::news::Told;
 use gterm_core::snippets::{self, Snippet};
-use gterm_core::workspace::FocusDir;
+use gterm_core::workspace::{FocusDir, TabId};
 
 /// One step of each setting.
 const SIZE_STEP: f64 = 0.05;
@@ -57,11 +60,27 @@ pub struct State {
     next_tab_id: Cell<u64>,
     /// The person is logging out: windows close without a question.
     session_ending: Cell<bool>,
+    /// Every window is about to close.
+    is_closing_all: Cell<bool>,
+    pub keeping: tabs::Keeping,
     /// The shortcut editor is waiting for a key.
     accelerators_suspended: Cell<bool>,
     /// The installed shortcuts, parsed: a running program doesn't get these.
     accelerators: RefCell<Vec<Accelerator>>,
     desktop_keys: Vec<KeyBind>,
+    /// Shows that somebody has clicked on a notification. It comes just before the
+    /// click itself.
+    click_token: RefCell<Option<String>>,
+    /// Hears of those, for as long as it's there.
+    tokens: RefCell<Option<gio::SignalSubscription>>,
+    /// The notifications that are out, by their terminal.
+    notifications: RefCell<BTreeSet<u64>>,
+    /// What a test would have put on the person's desktop.
+    #[cfg(test)]
+    pub told: RefCell<Vec<(u64, Told)>>,
+    /// Nobody waits ten seconds in a test.
+    #[cfg(test)]
+    pub tells_after: Cell<Option<std::time::Duration>>,
 }
 
 impl State {
@@ -97,9 +116,15 @@ impl State {
         let history = if cfg!(test) {
             History::nowhere()
         } else {
-            let bash = gtk::glib::home_dir().join(".bash_history");
+            let bash = glib::home_dir().join(".bash_history");
             History::new(history::default_path(), Some(bash))
         };
+        // An app for one program runs beside the one that has the tabs.
+        let is_alone = !application
+            .flags()
+            .contains(gio::ApplicationFlags::NON_UNIQUE);
+        let tabs_file = history::default_path().filter(|_| is_alone && !cfg!(test));
+        let tabs_file = tabs_file.as_deref().map(gterm_core::tabs::path_beside);
         let look = Look::new(&config);
         let help = Help::new(help::examples_file(), "man".into());
         let snippets_file = config_path.as_deref().map(snippets::path_beside);
@@ -113,11 +138,21 @@ impl State {
             last_focused: RefCell::default(),
             next_tab_id: Cell::new(0),
             session_ending: Cell::new(false),
+            is_closing_all: Cell::new(false),
+            keeping: tabs::Keeping::new(tabs_file),
             accelerators_suspended: Cell::new(false),
             accelerators: RefCell::default(),
             desktop_keys: desktop_keys.keys,
+            click_token: RefCell::default(),
+            tokens: RefCell::default(),
+            notifications: RefCell::default(),
+            #[cfg(test)]
+            told: RefCell::default(),
+            #[cfg(test)]
+            tells_after: Cell::default(),
         });
         state.install_actions();
+        state.hear_clicks();
         let weak = Rc::downgrade(&state);
         state.look.set_on_scheme_change(move || {
             if let Some(state) = weak.upgrade() {
@@ -127,6 +162,7 @@ impl State {
         let weak = Rc::downgrade(&state);
         state.application.connect_query_end(move |_| {
             if let Some(state) = weak.upgrade() {
+                state.closes_all();
                 state.session_ending.set(true);
                 crate::log!("window", "the session is ending; windows close at once");
             }
@@ -151,6 +187,100 @@ impl State {
         let id = self.next_tab_id.get() + 1;
         self.next_tab_id.set(id);
         id
+    }
+
+    // ----- notifications --------------------------------------------------
+
+    /// What a click on a notification does, and the token that comes with it. Mango
+    /// lets a window come to the front only with that, and GLib 2.90.1 leaves it out
+    /// (gio/gfdonotificationbackend.c, notify_signal).
+    fn hear_clicks(self: &Rc<Self>) {
+        let action = gio::SimpleAction::new(SHOW_TERMINAL, Some(glib::VariantTy::UINT64));
+        let weak = Rc::downgrade(self);
+        action.connect_activate(move |_, id| {
+            if let Some(state) = weak.upgrade()
+                && let Some(id) = id.and_then(|id| id.get::<u64>())
+            {
+                state.notifications.borrow_mut().remove(&id);
+                state.show_terminal(id);
+            }
+        });
+        self.application.add_action(&action);
+        if cfg!(test) {
+            return; // it would be the desktop's own bus
+        }
+        let weak = Rc::downgrade(self);
+        let tokens = self.application.dbus_connection().map(|bus| {
+            bus.subscribe_to_signal(
+                Some(NOTIFICATIONS),
+                Some(NOTIFICATIONS),
+                Some("ActivationToken"),
+                None,
+                None,
+                gio::DBusSignalFlags::NONE,
+                move |signal| {
+                    let token = signal.parameters.get::<(u32, String)>();
+                    if let (Some(state), Some((_, token))) = (weak.upgrade(), token) {
+                        *state.click_token.borrow_mut() = Some(token);
+                    }
+                },
+            )
+        });
+        *self.tokens.borrow_mut() = tokens;
+    }
+
+    /// Bring a terminal to the front, in whichever window it is.
+    fn show_terminal(self: &Rc<Self>, id: u64) {
+        let token = self.click_token.take();
+        let id = TabId::from_raw(id);
+        let window = self
+            .window_list()
+            .into_iter()
+            .find(|window| window.has_terminal(id));
+        if let Some(window) = window {
+            window.answer(id, token.as_deref());
+        }
+    }
+
+    /// Tell the person something about a terminal. It takes the place of what was
+    /// told about that before.
+    pub fn send_notification(&self, terminal: u64, told: &Told) {
+        self.notifications.borrow_mut().insert(terminal);
+        // What it says can be a program's words, so that isn't for the log.
+        crate::log!("news", "told about tile {terminal}");
+        #[cfg(test)]
+        self.told.borrow_mut().push((terminal, told.clone()));
+        if cfg!(test) {
+            return;
+        }
+        let notification = gio::Notification::new(&told.title);
+        notification.set_body(Some(&told.body));
+        notification.set_default_action_and_target_value(
+            &format!("app.{SHOW_TERMINAL}"),
+            Some(&terminal.to_variant()),
+        );
+        self.application
+            .send_notification(Some(&notification_id(terminal)), &notification);
+    }
+
+    #[cfg(test)]
+    pub fn has_notification(&self, terminal: u64) -> bool {
+        self.notifications.borrow().contains(&terminal)
+    }
+
+    /// Click on one, as the desktop does it.
+    #[cfg(test)]
+    pub fn click_notification(&self, terminal: u64) {
+        self.application
+            .activate_action(SHOW_TERMINAL, Some(&terminal.to_variant()));
+    }
+
+    /// It has been seen, or its terminal is gone.
+    pub fn withdraw_notification(&self, terminal: u64) {
+        if self.notifications.borrow_mut().remove(&terminal) {
+            self.application
+                .withdraw_notification(&notification_id(terminal));
+        }
     }
 
     // ----- shortcuts ------------------------------------------------------
@@ -429,6 +559,9 @@ impl State {
             "when_one_fails" => config.when_one_fails = value.to_string(),
             "suggestions" => config.suggestions = value.to_string(),
             "explanations" => config.explanations = value.to_string(),
+            "notify_after" => config.notify_after = value.to_string(),
+            "program_calls" => config.program_calls = value.to_string(),
+            "bring_back_tabs" => config.bring_back_tabs = value.to_string(),
             "newest_block" => config.newest_block = value.to_string(),
             _ => return,
         }
@@ -484,28 +617,37 @@ impl State {
         window
     }
 
-    pub fn register_window(&self, window: &Rc<TerminalWindow>) {
+    pub fn register_window(self: &Rc<Self>, window: &Rc<TerminalWindow>) {
         self.windows.borrow_mut().push(window.clone());
         self.note_focused(window);
+        self.windows_changed();
     }
 
     /// The window is closing for certain. A second call does nothing.
-    pub fn unregister_window(&self, window: &gtk::ApplicationWindow) {
+    pub fn unregister_window(self: &Rc<Self>, window: &gtk::ApplicationWindow) {
         self.windows
             .borrow_mut()
             .retain(|open| open.gtk_window() != window);
         crate::log!("window", "{} still open", self.windows.borrow().len());
+        self.windows_changed();
     }
 
-    pub fn note_focused(&self, window: &Rc<TerminalWindow>) {
+    pub fn note_focused(self: &Rc<Self>, window: &Rc<TerminalWindow>) {
         *self.last_focused.borrow_mut() = Rc::downgrade(window);
+        self.tabs_changed();
+    }
+
+    /// Every window closes from here on. What is open now is what comes back.
+    fn closes_all(&self) {
+        self.keep_for_next_start();
+        self.is_closing_all.set(true);
     }
 
     pub fn session_ending(&self) -> bool {
         self.session_ending.get()
     }
 
-    fn window_list(&self) -> Vec<Rc<TerminalWindow>> {
+    pub fn window_list(&self) -> Vec<Rc<TerminalWindow>> {
         self.windows.borrow().clone()
     }
 
@@ -517,7 +659,7 @@ impl State {
     }
 
     /// The window a command is meant for: the one used last.
-    fn active_window(&self) -> Option<Rc<TerminalWindow>> {
+    pub fn active_window(&self) -> Option<Rc<TerminalWindow>> {
         self.last_focused
             .borrow()
             .upgrade()
@@ -533,7 +675,9 @@ impl State {
         let Some(asking) = self.active_window() else {
             return;
         };
+        let state = self.clone();
         asking.ask_to_end("Quit Gimbal Terminal?", "Quit", &running, move || {
+            state.closes_all();
             for window in &windows {
                 window.close_at_once();
             }
@@ -608,6 +752,25 @@ impl State {
                 let now = self.config.borrow().explanations.clone();
                 self.set_shared("explanations", next_of(ON_OFF, &now));
             }
+            "terminal.notify-after" => self.set_shared("notify_after", text("value")),
+            "terminal.notify-after-next" => {
+                let now = self.config.borrow().notify_after.clone();
+                self.set_shared("notify_after", next_of(NOTIFY_AFTER, &now));
+            }
+            "terminal.program-calls" => self.set_shared("program_calls", text("value")),
+            "terminal.program-calls-next" => {
+                let now = self.config.borrow().program_calls.clone();
+                self.set_shared("program_calls", next_of(ON_OFF, &now));
+            }
+            "tab.bring-back" => {
+                self.set_shared("bring_back_tabs", text("value"));
+                self.bring_back_changed();
+            }
+            "tab.bring-back-next" => {
+                let now = self.config.borrow().bring_back_tabs.clone();
+                self.set_shared("bring_back_tabs", next_of(ON_OFF, &now));
+                self.bring_back_changed();
+            }
             "terminal.newest-block" => self.set_shared("newest_block", text("value")),
             "terminal.newest-block-next" => {
                 let now = self.config.borrow().newest_block.clone();
@@ -645,6 +808,9 @@ impl State {
             "tab.next" => window.next_tab(true),
             "tab.previous" => window.next_tab(false),
             "tab.move" => window.move_tab(number("from"), number("to")),
+            "find.open" | "find.open-from-box" => window.find_text(),
+            "link.open" => window.focused_terminal().act_on_link(false),
+            "link.copy" => window.focused_terminal().act_on_link(true),
             "terminal.copy" => window.focused_terminal().copy(),
             "terminal.paste" => window.focused_terminal().paste(),
             "terminal.previous-command" => window.focused_terminal().walk_history(true),
@@ -711,6 +877,14 @@ impl State {
 fn next_of(values: &[&'static str], now: &str) -> &'static str {
     let at = values.iter().position(|value| *value == now);
     values[at.map_or(0, |at| (at + 1) % values.len())]
+}
+
+/// The action behind a notification, and who shows those.
+const SHOW_TERMINAL: &str = "show-terminal";
+const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
+
+fn notification_id(terminal: u64) -> String {
+    format!("terminal-{terminal}")
 }
 
 fn action_name(command: &str) -> String {

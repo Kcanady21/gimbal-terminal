@@ -146,7 +146,7 @@ impl Output {
         self.scroll_to(self.value() + if up { -page } else { page });
     }
 
-    fn scroll_to(&self, value: f64) {
+    pub(super) fn scroll_to(&self, value: f64) {
         let adjustment = self.imp().vadjustment.borrow().clone();
         if let Some(adjustment) = adjustment {
             adjustment.set_value(value);
@@ -230,7 +230,7 @@ impl Output {
 
     /// Gives back where the first one's heading was, from the top of the view,
     /// and how high it is. None if nothing changed.
-    fn set_folded(&self, ids: &[u64], folded: bool) -> Option<(f64, f64)> {
+    pub(super) fn set_folded(&self, ids: &[u64], folded: bool) -> Option<(f64, f64)> {
         let imp = self.imp();
         let session = self.session()?;
         let was = {

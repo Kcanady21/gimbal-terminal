@@ -11,14 +11,18 @@ were given, and the newest file in `docs/notes/` before writing code.
 ```
 Cargo.toml            the workspace; every dependency pinned with =x.y.z
 crates/gterm-engine   libghostty-vt's C API, bash on a pty, one block for each
-                      command, and what Tab can mean. Uses gterm-core. No GTK
+                      command, searching one, and what Tab can mean. Uses
+                      gterm-core. No GTK
 crates/gterm-core     commands, settings, command line, the model of tabs, groups
-                      and columns; the history, snippets, manuals and examples,
-                      and reading a command that is being written. No GTK
+                      and columns; the history, snippets, manuals and examples;
+                      reading a command that is being written, links in a line,
+                      what a notification says, what is open. No GTK
 crates/gterm-ui       the app
   src/terminal/       one terminal: the box and what helps while typing, the
-                      output, the drawing, the keys
-  src/window.rs       one window: its terminals and what the model says of them
+                      output, the drawing, the keys, links
+  src/window.rs       one window: its terminals and what the model says of them.
+                      Under window/: finding, the menus, what to tell the person
+  src/app/tabs.rs     what is open, kept for the next start
   src/split.rs        the columns: tiles, dragging, borders, scrolling
 packaging/, nix/      desktop file, icon, NixOS module
 scripts/check.sh      fmt, clippy, tests, release build, cargo deny
@@ -28,10 +32,10 @@ docs/notes/           one file per part
 - `gterm-core` has `#![forbid(unsafe_code)]`. Neither it nor `gterm-engine` may
   depend on GTK, GDK, libadwaita or GtkSourceView (`deny.toml` enforces it).
 - `gterm-engine` is the only crate that calls C itself. `unsafe` is allowed in
-  six of its files: `sys.rs` (the bindings), `vt.rs`, `select.rs`, `keys.rs` and
-  `mouse.rs` (their safe wrappers) and `pty.rs` (one `pre_exec`). Each block has a
-  `// SAFETY:` comment, and no raw pointer leaves the crate. In `gterm-ui`, only
-  the blur module has any.
+  eight of its files: `sys.rs` (the bindings), `vt.rs`, `select.rs`, `find.rs`,
+  `links.rs`, `keys.rs` and `mouse.rs` (their safe wrappers) and `pty.rs` (one
+  `pre_exec`). Each block has a `// SAFETY:` comment, and no raw pointer leaves the
+  crate. In `gterm-ui`, only the blur module has any.
 - Files copied from Gimbal Text name their source in the second line. A fix in
   one of them may be needed there too, and the other way round: say so in your
   notes.
@@ -88,7 +92,12 @@ desktop's own display.**
   there are, and pass on only one of those (`gterm-engine/src/help.rs`). Tab is the
   exception: the person's own bash does there what it does in any terminal.
 - Never write output to disk. Commands go into the history file, the ones the
-  person saves into `snippets.toml`, and nowhere else.
+  person saves into `snippets.toml`, and nowhere else. `tabs.toml` has folders and
+  the layout; of a command that is running, only when it was started.
+- **Never put a command into a notification.** The desktop keeps a list of those.
+  Only a name that is known to be one goes in (`Help::short_name`).
+- **A test never uses the desktop's message bus.** It is the person's own: what a
+  test sends there shows up on their screen (`cfg!(test)` in `app.rs`).
 
 ## How to write the code
 
@@ -101,13 +110,15 @@ desktop's own display.**
 - **A program can do anything at any time:** end, change its name, print without
   end, ask for the keyboard. Nothing the person is doing (a drag, an open menu, a
   question) may break because of it.
-- **The window never waits for a program.** Reading and writing are threads' work.
+- **The window never waits for a program, or for a folder.** Reading and writing are
+  threads' work. On a server that is gone, even asking whether there is a folder takes
+  minutes: `ask.rs` asks beside the window.
 - **No fixed sizes, colours, fonts or durations in widgets.** Sizes are design
   tokens times the scale; colours come from the live theme; fonts from the
   desktop or the settings; durations go through `motion::ms`. Only `look/` builds
   CSS.
 - **Nothing that is measured may get slower by more than a tenth.** The numbers
-  are in `docs/notes/`, the newest in `M4.md`.
+  are in `docs/notes/`, the newest in `M5.md`.
 - **No new dependency without a reason,** pinned with `=x.y.z`.
 - **License header** in every source file:
   `// SPDX-License-Identifier: GPL-3.0-or-later`.

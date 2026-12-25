@@ -9,6 +9,7 @@ use gtk::{gdk, glib};
 
 use super::TerminalWindow;
 use crate::look::css::menu_panel_height;
+use crate::terminal::links::Leads;
 use gterm_core::command::{Caller, Invocation};
 use gterm_core::workspace::{GroupId, TabId};
 
@@ -92,6 +93,18 @@ impl Menu {
     }
 }
 
+/// An address or a path that fits in a menu. Its end says more than its middle.
+fn short_note(text: &str) -> String {
+    const LONGEST: usize = 48;
+    let count = text.chars().count();
+    if count <= LONGEST {
+        return text.to_string();
+    }
+    let start: String = text.chars().take(LONGEST / 2).collect();
+    let end: String = text.chars().skip(count - LONGEST / 2).collect();
+    format!("{start}…{end}")
+}
+
 /// How high the screen is that this widget is on.
 fn screen_height(widget: &gtk::Widget) -> i32 {
     widget
@@ -127,12 +140,46 @@ impl TerminalWindow {
         menu.open();
     }
 
-    /// The menu of a terminal's output.
+    /// The menu of a terminal's output. Whether something there can be opened is known
+    /// a moment later.
     pub fn terminal_menu(self: &Rc<Self>, id: TabId, x: i32, y: i32) {
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let terminal = weak.upgrade().and_then(|ui| ui.terminal(id));
+            let link = match &terminal {
+                Some(terminal) => terminal.link_at(x.into(), y.into()).await,
+                None => return,
+            };
+            if let Some(ui) = weak.upgrade().filter(|ui| !ui.is_gone()) {
+                ui.open_terminal_menu(id, x, y, link.map(|link| link.leads));
+            }
+        });
+    }
+
+    fn open_terminal_menu(self: &Rc<Self>, id: TabId, x: i32, y: i32, link: Option<Leads>) {
         let Some(terminal) = self.terminal(id) else {
             return;
         };
         let menu = Menu::new(self, &terminal.output_widget(), x.into(), y.into());
+        if let Some(leads) = link {
+            let (open, copy) = match &leads {
+                Leads::Address(_) => ("Open Link", "Copy Link"),
+                Leads::Folder(_) => ("Open Folder", "Copy Path"),
+                Leads::File { .. } => ("Open File", "Copy Path"),
+            };
+            menu.note(&short_note(&leads.written()));
+            for (label, command) in [(open, "link.open"), (copy, "link.copy")] {
+                let leads = leads.clone();
+                menu.entry(label, true, move |ui| {
+                    ui.focus_view(id);
+                    if let Some(terminal) = ui.terminal(id) {
+                        terminal.mean_link(&leads);
+                        run(ui, command);
+                    }
+                });
+            }
+            menu.rule();
+        }
         let on_block = |label: &str, enabled: bool, block: u64, command: &'static str| {
             let terminal = Rc::downgrade(&terminal);
             menu.entry(label, enabled, move |ui| {

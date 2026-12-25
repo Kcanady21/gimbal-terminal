@@ -164,7 +164,10 @@ impl Session {
             let fed = screen.feed(rest);
             rest = &rest[fed.used..];
             let replies = screen.take_replies();
+            let call = screen.take_call();
             self.pty.write(replies);
+            // Bash itself rings when it can't make sense of a key.
+            events.extend(call.filter(|_| self.running().is_some()).map(Event::Called));
             if let Some(marker) = fed.note.and_then(|note| self.token.parse(&note)) {
                 if marker == Marker::Ready {
                     // Bash has read its start-up file, and has said by now
@@ -332,7 +335,7 @@ const CONTROL_U: u8 = 0x15;
 mod tests {
     use super::*;
     use crate::blocks::Kind;
-    use crate::vt::Rgb;
+    use crate::vt::{Call, Rgb};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
@@ -500,6 +503,30 @@ mod tests {
         bash.type_text("secret\r");
         bash.wait("the prompt", |bash| bash.session.is_waiting());
         assert_eq!(bash.session.blocks()[1].screen.text(), "password:\n6");
+    }
+
+    #[test]
+    fn only_a_program_that_runs_can_ask_for_the_person() {
+        let mut bash = Bash::new();
+        bash.run("printf 'a\\ab'; sleep 0.05; printf '\\e]9;Look here\\a'");
+        let calls: Vec<Call> = bash
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Called(call) => Some(call.clone()),
+                _ => None,
+            })
+            .collect();
+        let message = Call::Message {
+            title: String::new(),
+            body: "Look here".into(),
+        };
+        assert_eq!(calls, [Call::Bell, message]);
+        // A key that bash has no use for makes it ring.
+        bash.events.clear();
+        bash.session.pty.write(b"\x1b[99~".to_vec());
+        bash.listen(Duration::from_millis(100));
+        assert!(!bash.events.iter().any(|it| matches!(it, Event::Called(_))));
     }
 
     #[test]
