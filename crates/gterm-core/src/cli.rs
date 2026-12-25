@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// After gimbal-text bdf9adb crates/gt-core/src/cli.rs
+//! The command line: `gimbal-terminal [OPTION…] [FOLDER]`.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+pub const HELP: &str = "\
+Usage:
+  gimbal-terminal [OPTION…] [FOLDER]
+
+  Opens a window with a terminal in FOLDER, or in the folder you are in.
+
+Options:
+  -h, --help         Show this help and exit
+  -V, --version      Show the version and exit
+";
+
+/// Whether this process runs as root, as it does under `sudo`. The app never
+/// does: under `sudo` it can't reach the desktop's display (sudo drops
+/// `WAYLAND_DISPLAY`, so GTK only says "Failed to open display").
+pub fn running_as_root() -> bool {
+    rustix::process::geteuid().is_root()
+}
+
+/// What `gimbal-terminal` prints, instead of starting, when it runs as root.
+pub const ROOT_REFUSAL: &str = "\
+Gimbal Terminal doesn't run with sudo or as root.
+
+Under sudo it can't open a window on your screen. Run it as yourself, and use
+sudo inside it for the commands that need it:
+
+    gimbal-terminal
+";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommandLine {
+    pub help: bool,
+    pub version: bool,
+    pub folder: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error(String);
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// `args` are what follows the program's name.
+pub fn parse(args: &[OsString]) -> Result<CommandLine, Error> {
+    let mut line = CommandLine::default();
+    let mut only_folders = false;
+    for arg in args {
+        let text = arg.to_string_lossy();
+        match text.as_ref() {
+            "--" if !only_folders => only_folders = true,
+            "-h" | "--help" if !only_folders => line.help = true,
+            "-V" | "--version" if !only_folders => line.version = true,
+            option if !only_folders && option.len() > 1 && option.starts_with('-') => {
+                return Err(Error(format!("unknown option {option}")));
+            }
+            _ if line.folder.is_some() => {
+                return Err(Error("only one folder can be given".to_string()));
+            }
+            _ => line.folder = Some(PathBuf::from(arg)),
+        }
+    }
+    Ok(line)
+}
+
+/// Where the first terminal starts. `here` is the folder the command was
+/// given in. Started from the desktop that can be `/`, which nobody means.
+pub fn start_folder(
+    folder: Option<&Path>,
+    here: Option<&Path>,
+    home: &Path,
+) -> Result<PathBuf, Error> {
+    let base = here.filter(|here| *here != Path::new("/")).unwrap_or(home);
+    let Some(folder) = folder else {
+        return Ok(base.to_path_buf());
+    };
+    let folder = base.join(folder);
+    if folder.is_dir() {
+        Ok(folder)
+    } else {
+        Err(Error(format!("{} is not a folder", folder.display())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(args: &[&str]) -> Result<CommandLine, Error> {
+        parse(&args.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_folder_and_the_two_options_are_understood() {
+        assert_eq!(line(&[]), Ok(CommandLine::default()));
+        assert_eq!(line(&["src"]).unwrap().folder, Some("src".into()));
+        assert!(line(&["-h"]).unwrap().help && line(&["--version"]).unwrap().version);
+        assert_eq!(line(&["--", "-h"]).unwrap().folder, Some("-h".into()));
+        assert!(
+            line(&["--nonsense"])
+                .unwrap_err()
+                .to_string()
+                .contains("--nonsense")
+        );
+        assert!(line(&["a", "b"]).is_err());
+    }
+
+    #[test]
+    fn a_terminal_starts_where_it_was_asked_for() {
+        let home = std::env::temp_dir();
+        let start = |folder: Option<&str>, here: Option<&str>| {
+            start_folder(folder.map(Path::new), here.map(Path::new), &home)
+        };
+        assert_eq!(start(None, Some("/usr")), Ok("/usr".into()));
+        assert_eq!(start(None, Some("/")), Ok(home.clone()));
+        assert_eq!(start(None, None), Ok(home.clone()));
+        assert_eq!(start(Some("/usr"), None), Ok("/usr".into()));
+        assert_eq!(start(Some("bin"), Some("/usr")), Ok("/usr/bin".into()));
+        let error = start(Some("no-such-folder"), Some("/usr")).unwrap_err();
+        assert_eq!(error.to_string(), "/usr/no-such-folder is not a folder");
+    }
+
+    #[test]
+    fn the_root_refusal_says_what_to_do_instead() {
+        assert!(ROOT_REFUSAL.contains("use\nsudo inside it"));
+        assert!(HELP.contains("[FOLDER]"));
+    }
+}

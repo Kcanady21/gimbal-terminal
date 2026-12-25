@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "gterm-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-channel.workspace = true
+rustix = { workspace = true, features = ["event", "pipe", "pty", "stdio", "termios"] }
+
+[build-dependencies]
+pkg-config.workspace = true
+
+[lints]
+workspace = true

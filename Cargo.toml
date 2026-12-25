@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "GPL-3.0-or-later"
+publish = false
+repository = "https://github.com/Kcanady21/gimbal-terminal"
+
+[workspace.dependencies]
+gtk = { package = "gtk4", version = "=0.11.5", features = ["v4_22"] }
+adw = { package = "libadwaita", version = "=0.9.2", features = ["v1_9"] }
+# gio is already gtk's own GIO binding. M1e needs the v2_80 feature for
+# ApplicationCommandLine::print_literal/printerr_literal, so --help from a
+# second launch prints to that launch's terminal. GTK 4.22 needs GLib ≥ 2.84.
+gio = { version = "=0.22.11", features = ["v2_80"] }
+# sourceview5 0.11.3 is the release that matches gtk4 0.11 (its gtk features
+# stop at gtk_v4_18, which is the floor; v5_18 selects the installed 5.18).
+sourceview5 = { version = "=0.11.3", features = ["v5_18"] }
+# async-channel 2.5.0 (MIT/Apache-2.0) wakes the GTK main loop from the thread
+# that reads the shell. glib 0.22 no longer has MainContext::channel.
+async-channel = "=2.5.0"
+gdk4-wayland = { version = "=0.11.5", features = ["wayland_crate"] }
+wayland-client = "=0.31.15"
+wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
+toml_edit = "=0.25.17"
+# access(2) with ACL and supplementary-group rules; std has no safe wrapper
+# and both crates forbid unsafe code. rustix is MIT/Apache-2.0; xattr is
+# MIT/Apache-2.0 and uses rustix on Linux. "process" is for geteuid(2): the
+# app refuses to run as root (cli::running_as_root).
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process", "std"] }
+# pkg-config 0.3.34 (MIT/Apache-2.0) finds libghostty-vt for gt-term's build
+# script. It was in the tree already, under gtk4's own build scripts.
+pkg-config = "=0.3.34"
+gterm-core = { path = "crates/gterm-core" }
+gterm-engine = { path = "crates/gterm-engine" }
+gterm-ui = { path = "crates/gterm-ui" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+debug = "line-tables-only"

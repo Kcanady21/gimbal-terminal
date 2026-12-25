@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Gimbal Terminal
+GenericName=Terminal
+Comment=Run commands, each with its output in a block of its own
+Exec=gimbal-terminal
+Icon=io.github.kcanady21.GimbalTerminal-symbolic
+Terminal=false
+Categories=GNOME;GTK;System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;cmd;bash;
+StartupNotify=true

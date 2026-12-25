@@ -1,0 +1,1311 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copied from gimbal-text bdf9adb crates/gt-ui/src/header.rs
+// Copied from gimbal-files 7a56702 crates/fm-ui/src/header.rs
+//! The window's custom header: ☰, the tab strip, the new-tab button and the
+//! desktop's window buttons.
+//!
+//! The strip is a `GtkFixed` like Gimbal Files': each pill sits at a pitch,
+//! drag reorder uses the same layout arithmetic, and when the tabs no longer
+//! fit the strip collapses to one "N tabs" pill with a popover list.
+
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+
+use gtk::gdk;
+use gtk::glib;
+use gtk::pango;
+use gtk::prelude::*;
+
+use crate::log;
+use crate::look::css;
+use crate::look::icons::{self, MockupIcon};
+use crate::look::tokens::{GAP_L, GAP_S, HEADER_INSET, PILL_W, scaled};
+use crate::platform;
+use crate::window::{GroupView, TerminalWindow};
+use gterm_core::command::{Caller, Invocation};
+use gterm_core::config::{READING_GRAY, READING_PAPER};
+
+#[derive(Clone, Copy)]
+struct DragState {
+    index: usize,
+    start_x: f64,
+    start_y: f64,
+    base: f64,
+    to: usize,
+}
+
+/// The three size rows of the Settings Appearance page.
+#[derive(Clone, Copy)]
+pub(crate) enum SizeKind {
+    Scale,
+    UiText,
+    Text,
+}
+
+impl SizeKind {
+    fn label(self) -> &'static str {
+        match self {
+            SizeKind::Scale => "Interface Size",
+            SizeKind::UiText => "Interface Text",
+            SizeKind::Text => "Terminal Text",
+        }
+    }
+
+    fn value(self, ui: &TerminalWindow) -> f64 {
+        match self {
+            SizeKind::Scale => ui.state().scale(),
+            SizeKind::UiText => ui.state().ui_text_size(),
+            SizeKind::Text => ui.state().look.text_zoom(),
+        }
+    }
+
+    fn smaller(self) -> &'static str {
+        match self {
+            SizeKind::Scale => "view.scale-down",
+            SizeKind::UiText => "view.ui-text-smaller",
+            SizeKind::Text => "view.text-zoom-out",
+        }
+    }
+
+    fn larger(self) -> &'static str {
+        match self {
+            SizeKind::Scale => "view.scale-up",
+            SizeKind::UiText => "view.ui-text-larger",
+            SizeKind::Text => "view.text-zoom-in",
+        }
+    }
+
+    fn reset(self) -> &'static str {
+        match self {
+            SizeKind::Scale => "view.scale-reset",
+            SizeKind::UiText => "view.ui-text-reset",
+            SizeKind::Text => "view.text-zoom-reset",
+        }
+    }
+}
+
+/// `1.0` → `100 %`.
+pub(crate) fn size_percent(value: f64) -> String {
+    format!("{:.0} %", value * 100.0)
+}
+
+pub struct Header {
+    handle: gtk::WindowHandle,
+    menu_button: gtk::Button,
+    new_tab: gtk::Button,
+    strip: gtk::Fixed,
+    scroller: gtk::ScrolledWindow,
+    win_left: gtk::Box,
+    win_right: gtk::Box,
+    /// The Maximize buttons' images, so a maximize toggle swaps their glyph
+    /// without rebuilding (and destroying the clicked button).
+    win_maximize: RefCell<Vec<(gtk::Button, gtk::Image)>>,
+    /// How many window buttons are drawn, both sides together.
+    win_button_total: Cell<usize>,
+    /// The pill widgets in strip order (each is a `gl-pill-wrap`).
+    pills: RefCell<Vec<gtk::Widget>>,
+    /// One "N tabs" pill stands for all of them.
+    collapsed: Cell<bool>,
+    drag: Cell<Option<DragState>>,
+    /// The scroller's page size: the visible width the strip has.
+    available: Cell<i32>,
+    scale: Cell<f64>,
+    /// The interface text multiplier, kept for the pill widths and title
+    /// budgets that do not have the window at hand.
+    ui_text: Cell<f64>,
+    ui: RefCell<Weak<TerminalWindow>>,
+    wired: Cell<bool>,
+}
+
+impl Header {
+    pub fn new() -> Rc<Self> {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        row.set_hexpand(true);
+
+        let win_left = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+
+        let menu_button = icon_button("open-menu-symbolic", "nav");
+        menu_button.set_tooltip_text(Some("Menu"));
+        menu_button.update_property(&[gtk::accessible::Property::Label("Menu")]);
+        row.append(&menu_button);
+
+        let strip = gtk::Fixed::new();
+        strip.add_css_class("gl-strip");
+        strip.set_valign(gtk::Align::Center);
+        row.append(&strip);
+
+        let new_tab = icons::button(MockupIcon::NewTab);
+        new_tab.add_css_class("newtab");
+        new_tab.set_valign(gtk::Align::Center);
+        new_tab.set_tooltip_text(Some("New Tab"));
+        new_tab.update_property(&[gtk::accessible::Property::Label("New Tab")]);
+        row.append(&new_tab);
+
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.add_css_class("gl-header-spacer");
+        spacer.set_hexpand(true);
+        row.append(&spacer);
+
+        // A zero-minimum External scroller lets the header shrink while the
+        // strip re-flows; the window buttons stay outside it, so a narrow
+        // window can never scroll them out of sight (Kyle, Nov 29).
+        let scroller = gtk::ScrolledWindow::new();
+        scroller.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
+        scroller.set_min_content_width(0);
+        scroller.set_propagate_natural_width(false);
+        scroller.set_has_frame(false);
+        scroller.set_child(Some(&row));
+        scroller.set_hexpand(true);
+
+        let win_right = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let outer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        outer.add_css_class("gl-header");
+        outer.append(&win_left);
+        outer.append(&scroller);
+        outer.append(&win_right);
+        let handle = gtk::WindowHandle::builder().child(&outer).build();
+
+        Rc::new(Self {
+            handle,
+            menu_button,
+            new_tab,
+            strip,
+            scroller,
+            win_left,
+            win_right,
+            win_maximize: RefCell::new(Vec::new()),
+            win_button_total: Cell::new(0),
+            pills: RefCell::new(Vec::new()),
+            collapsed: Cell::new(false),
+            drag: Cell::new(None),
+            available: Cell::new(0),
+            scale: Cell::new(1.0),
+            ui_text: Cell::new(1.0),
+            ui: RefCell::new(Weak::new()),
+            wired: Cell::new(false),
+        })
+    }
+
+    /// The header's widget, for the window's box.
+    pub fn widget(&self) -> &gtk::WindowHandle {
+        &self.handle
+    }
+
+    fn window_ui(&self) -> Option<Rc<TerminalWindow>> {
+        self.ui.borrow().upgrade()
+    }
+
+    /// Attach the window: the ☰ and new-tab handlers, the window buttons and
+    /// the tab-strip signals. Called once, after the window exists.
+    pub fn wire(self: &Rc<Self>, ui: &Rc<TerminalWindow>) {
+        if self.wired.replace(true) {
+            return;
+        }
+        *self.ui.borrow_mut() = Rc::downgrade(ui);
+
+        let header = self.clone();
+        self.menu_button
+            .connect_clicked(move |_| drop(header.open_menu()));
+
+        let header = self.clone();
+        self.new_tab.connect_clicked(move |_| {
+            if let Some(ui) = header.window_ui() {
+                ui.state().dispatch(Caller::Ui, Invocation::new("tab.new"));
+            }
+        });
+
+        // The visible width drives `header_fits`. Never rebuild mid-drag.
+        let weak = Rc::downgrade(self);
+        self.scroller.hadjustment().connect_notify_local(
+            Some("page-size"),
+            move |adjustment, _| {
+                let width = adjustment.page_size() as i32;
+                let Some(header) = weak.upgrade() else {
+                    return;
+                };
+                if width > 0 && width != header.available.get() {
+                    header.available.set(width);
+                    if header.drag.get().is_none()
+                        && let Some(ui) = header.window_ui()
+                    {
+                        header.refresh(&ui);
+                    }
+                }
+            },
+        );
+
+        self.rebuild_window_buttons(ui);
+        self.watch(ui);
+        self.refresh(ui);
+    }
+
+    /// Rebuild the strip from the window's pills, collapsing to the overflow
+    /// pill when `header_fits` says the pills cannot fit.
+    pub fn refresh(self: &Rc<Self>, ui: &Rc<TerminalWindow>) {
+        if self.drag.get().is_some() {
+            return; // the end of the drag refreshes
+        }
+        self.scale.set(ui.state().scale());
+        self.ui_text.set(ui.state().ui_text_size());
+        let views = ui.group_views();
+        let collapsed = self.update_layout(ui, views.len(), ui.tab_count());
+        self.collapsed.set(collapsed);
+
+        // The old popover is unparented by its pill's destroy handler as the
+        // strip is cleared.
+        self.pills.borrow_mut().clear();
+        while let Some(child) = self.strip.first_child() {
+            self.strip.remove(&child);
+        }
+
+        if collapsed {
+            let widget = self.make_accordion(ui);
+            self.strip.put(&widget, 0.0, 0.0);
+            self.pills.borrow_mut().push(widget);
+        } else {
+            let pitch = self.pitch();
+            for (index, view) in views.iter().enumerate() {
+                let widget = self.make_pill(ui, index, view);
+                self.strip.put(&widget, index as f64 * pitch, 0.0);
+                self.pills.borrow_mut().push(widget);
+            }
+        }
+        log::write_line(
+            "header",
+            format_args!(
+                "{} pill(s), {} tab(s), {} pills, overflow {}",
+                views.len(),
+                ui.tab_count(),
+                self.pills.borrow().len(),
+                collapsed
+            ),
+            true,
+        );
+    }
+
+    /// New names for the pills, in place: a program can change one at any time,
+    /// also while a pill is dragged or its menu is open.
+    pub fn set_titles(&self, views: &[GroupView]) {
+        let pills = self.pills.borrow();
+        if self.collapsed.get() || pills.len() != views.len() {
+            return;
+        }
+        for (wrap, view) in pills.iter().zip(views) {
+            if let Some(pill) = wrap.first_child().and_downcast::<gtk::CenterBox>() {
+                self.name_pill(&pill, view);
+            }
+        }
+    }
+
+    fn name_pill(&self, pill: &gtk::CenterBox, view: &GroupView) {
+        pill.set_tooltip_text(Some(&view.tooltip));
+        pill.update_property(&[gtk::accessible::Property::Label(view.title.as_str())]);
+        let chars = css::tab_title_chars(self.scale.get(), self.ui_text.get());
+        let label = tab_content(&view.title, chars);
+        // `chars` counts narrow letters. Asking for that many average ones makes
+        // the pill want more than its width, and the + button moves away.
+        label.set_max_width_chars(chars * 11 / 13);
+        pill.set_center_widget(Some(&label));
+    }
+
+    /// How wide the strip wants to be.
+    #[cfg(test)]
+    pub fn strip_width(&self) -> i32 {
+        self.strip.measure(gtk::Orientation::Horizontal, -1).1
+    }
+
+    #[cfg(test)]
+    pub fn menu_button(&self) -> &gtk::Button {
+        &self.menu_button
+    }
+
+    /// A pill's widget, for the window's tests.
+    #[cfg(test)]
+    pub fn pill(&self, index: usize) -> gtk::Widget {
+        let wrap = self.pills.borrow()[index].clone();
+        wrap.first_child().expect("a pill in its wrap")
+    }
+
+    fn pitch(&self) -> f64 {
+        (css::tab_pill_width(self.scale.get(), self.ui_text.get())
+            + scaled(GAP_L, self.scale.get())) as f64
+    }
+
+    fn update_layout(&self, ui: &Rc<TerminalWindow>, pills: usize, tab_count: usize) -> bool {
+        let scale = ui.state().scale();
+        let available = self.available.get();
+        if available <= 0 || tab_count == 0 {
+            return false;
+        }
+        // `available` is the scroller's width: the header minus its insets
+        // and the pinned window buttons. `header_fits` budgets the whole
+        // header, so add those back; the new-tab button lives inside the
+        // scroller and is subtracted.
+        let whole = available
+            + 2 * scaled(HEADER_INSET, scale)
+            + self.win_button_total.get() as i32 * css::window_button_width(scale);
+        let fit = css::header_fits(
+            whole - css::new_tab_width(scale),
+            pills,
+            self.win_button_total.get(),
+            scale,
+            ui.state().ui_text_size(),
+        );
+        !fit.fits && tab_count > 1
+    }
+
+    fn make_pill(
+        self: &Rc<Self>,
+        ui: &Rc<TerminalWindow>,
+        index: usize,
+        view: &GroupView,
+    ) -> gtk::Widget {
+        let id = view.id;
+        let pill = gtk::CenterBox::new();
+        pill.add_css_class("gl-pill");
+        pill.add_css_class("tab");
+        pill.set_valign(gtk::Align::Center);
+        if view.active {
+            pill.add_css_class("active");
+        }
+        if view.selected {
+            pill.add_css_class("selected");
+        }
+        self.name_pill(&pill, view);
+
+        let close = gtk::Button::new();
+        close.set_focus_on_click(false);
+        close.add_css_class("gl-pill-close");
+        close.set_valign(gtk::Align::Center);
+        let close_label = if view.split {
+            "Close Group"
+        } else {
+            "Close Tab"
+        };
+        close.set_tooltip_text(Some(close_label));
+        close.update_property(&[gtk::accessible::Property::Label(close_label)]);
+        close.set_child(Some(&gtk::Image::from_icon_name("window-close-symbolic")));
+        let weak_ui = Rc::downgrade(ui);
+        close.connect_clicked(move |_| {
+            let weak = weak_ui.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.close_pill(id);
+                }
+            });
+        });
+        pill.set_end_widget(Some(&close));
+
+        let click = gtk::GestureClick::new();
+        click.set_button(1);
+        let weak_ui = Rc::downgrade(ui);
+        click.connect_released(move |gesture, _, _, _| {
+            let state = gesture.current_event_state();
+            let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+            let weak = weak_ui.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.pill_clicked(id, ctrl, shift);
+                }
+            });
+        });
+        pill.add_controller(click);
+
+        let right = gtk::GestureClick::new();
+        right.set_button(3);
+        let weak_ui = Rc::downgrade(ui);
+        let anchor = pill.clone().upcast::<gtk::Widget>();
+        right.connect_pressed(move |_, _, x, y| {
+            if let Some(ui) = weak_ui.upgrade() {
+                ui.pill_menu(id, &anchor, x, y);
+            }
+        });
+        pill.add_controller(right);
+
+        let drag = gtk::GestureDrag::new();
+        let header_begin = self.clone();
+        drag.connect_drag_begin(move |gesture, _, _| {
+            if let Some((x, y)) = pointer_pos(gesture) {
+                header_begin.drag_begin(index, x, y);
+            }
+        });
+        let header_update = self.clone();
+        drag.connect_drag_update(move |gesture, _, _| {
+            let Some((x, y)) = pointer_pos(gesture) else {
+                return;
+            };
+            let Some(state) = header_update.drag.get() else {
+                return;
+            };
+            let dx = x - state.start_x;
+            let dy = y - state.start_y;
+            // Claim once the surface distance from the press passes the drag
+            // threshold. Never on press: that would deny the click gesture.
+            if let Some(pill) = gesture.widget()
+                && pill.drag_check_threshold(0, 0, dx.round() as i32, dy.round() as i32)
+                && gesture.set_state(gtk::EventSequenceState::Claimed)
+            {
+                crate::log!("drag", "claimed the sequence at dx {dx:.1}");
+            }
+            header_update.drag_move(x);
+        });
+        let header_end = self.clone();
+        drag.connect_drag_end(move |gesture, _, _| {
+            if let Some((x, _)) = pointer_pos(gesture) {
+                header_end.drag_move(x);
+            }
+            header_end.drag_end();
+        });
+        let header_cancel = self.clone();
+        drag.connect_cancel(move |_, _| {
+            crate::log!("drag", "cancel");
+            header_cancel.drag_cancel();
+        });
+        pill.add_controller(drag);
+
+        let wrapper = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        wrapper.add_css_class("gl-pill-wrap");
+        wrapper.set_valign(gtk::Align::Center);
+        wrapper.append(&pill);
+        wrapper.upcast()
+    }
+
+    fn make_accordion(self: &Rc<Self>, ui: &Rc<TerminalWindow>) -> gtk::Widget {
+        let pill = gtk::CenterBox::new();
+        pill.add_css_class("gl-pill");
+        pill.add_css_class("accordion");
+        pill.set_valign(gtk::Align::Center);
+        let label = gtk::Label::new(Some(&format!("{} tabs", ui.tab_count())));
+        pill.set_center_widget(Some(&label));
+        pill.set_can_focus(true);
+
+        let click = gtk::GestureClick::new();
+        click.set_button(1);
+        let weak = Rc::downgrade(self);
+        click.connect_released(move |click, _, _, _| {
+            if let (Some(header), Some(pill)) = (weak.upgrade(), click.widget()) {
+                header.open_pill_list(&pill);
+            }
+        });
+        pill.add_controller(click);
+
+        let key = gtk::EventControllerKey::new();
+        key.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        key.connect_key_pressed(move |key, keyval, _, _| {
+            if matches!(
+                keyval,
+                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space
+            ) {
+                if let (Some(header), Some(pill)) = (weak.upgrade(), key.widget()) {
+                    header.open_pill_list(&pill);
+                }
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        pill.add_controller(key);
+
+        let wrapper = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        wrapper.add_css_class("gl-pill-wrap");
+        wrapper.set_valign(gtk::Align::Center);
+        wrapper.append(&pill);
+
+        wrapper.upcast()
+    }
+
+    /// The collapsed strip's list of pills. Made as it opens, so that it has
+    /// the names of now.
+    fn open_pill_list(&self, anchor: &gtk::Widget) {
+        let Some(ui) = self.window_ui() else {
+            return;
+        };
+        let popover = gtk::Popover::new();
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        menu.add_css_class("gl-menu");
+        for view in ui.group_views() {
+            let id = view.id;
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let choose = gtk::Button::new();
+            choose.add_css_class("gl-menu-item");
+            choose.set_hexpand(true);
+            choose.set_tooltip_text(Some(&view.tooltip));
+            let label = tab_content(&view.title, 48);
+            label.set_xalign(0.0);
+            choose.set_child(Some(&label));
+            let weak_ui = Rc::downgrade(&ui);
+            let weak_popover = popover.clone();
+            choose.connect_clicked(move |_| {
+                weak_popover.popdown();
+                let weak = weak_ui.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.pill_clicked(id, false, false);
+                    }
+                });
+            });
+            row.append(&choose);
+
+            let close = gtk::Button::new();
+            close.add_css_class("gl-pill-close");
+            close.set_valign(gtk::Align::Center);
+            close.set_tooltip_text(Some("Close"));
+            close.update_property(&[gtk::accessible::Property::Label("Close")]);
+            close.set_child(Some(&gtk::Image::from_icon_name("window-close-symbolic")));
+            let weak_ui = Rc::downgrade(&ui);
+            let weak_popover = popover.clone();
+            close.connect_clicked(move |_| {
+                weak_popover.popdown();
+                let weak = weak_ui.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.close_pill(id);
+                    }
+                });
+            });
+            row.append(&close);
+            menu.append(&row);
+        }
+
+        let scroller = gtk::ScrolledWindow::new();
+        scroller.add_css_class("gl-menu-scroll");
+        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroller.set_propagate_natural_height(true);
+        scroller.set_propagate_natural_width(true);
+        scroller.set_overlay_scrolling(false);
+        scroller.set_min_content_width(scaled(PILL_W, self.scale.get()));
+        scroller.set_max_content_height(css::menu_panel_height(
+            ui.gtk_window().height(),
+            self.scale.get(),
+        ));
+        scroller.set_child(Some(&menu));
+        popover.set_child(Some(&scroller));
+        ui.pop_up(&popover, anchor);
+    }
+
+    fn drag_begin(self: &Rc<Self>, index: usize, pointer_x: f64, pointer_y: f64) {
+        let base = index as f64 * self.pitch();
+        self.drag.set(Some(DragState {
+            index,
+            start_x: pointer_x,
+            start_y: pointer_y,
+            base,
+            to: index,
+        }));
+        let pill = self.pills.borrow().get(index).cloned();
+        if let Some(pill) = pill {
+            // Raise with insert_after; never unparent during a drag.
+            pill.insert_after(&self.strip, self.strip.last_child().as_ref());
+            self.strip.move_(&pill, base, 0.0);
+        }
+    }
+
+    fn drag_move(self: &Rc<Self>, pointer_x: f64) {
+        let Some(drag) = self.drag.get() else {
+            return;
+        };
+        let count = self.pills.borrow().len();
+        let layout = css::drag_layout(drag.index, pointer_x - drag.start_x, self.pitch(), count);
+        let dragged = self.pills.borrow().get(drag.index).cloned();
+        if let Some(pill) = dragged {
+            self.strip.move_(&pill, drag.base + layout.offset, 0.0);
+        }
+        if layout.to != drag.to {
+            let pills: Vec<gtk::Widget> = self.pills.borrow().clone();
+            for (index, slide) in layout.slides.iter().enumerate() {
+                if index != drag.index
+                    && let Some(pill) = pills.get(index)
+                {
+                    set_slide(pill, *slide);
+                }
+            }
+        }
+        self.drag.set(Some(DragState {
+            to: layout.to,
+            ..drag
+        }));
+    }
+
+    fn drag_end(self: &Rc<Self>) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        // Rebuild after the gesture's handler returns: it removes the widget
+        // the gesture fired on.
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(header) = weak.upgrade() else {
+                return;
+            };
+            let Some(ui) = header.window_ui() else {
+                return;
+            };
+            if drag.to != drag.index {
+                ui.state().dispatch(
+                    Caller::Ui,
+                    Invocation::new("tab.move")
+                        .arg("from", drag.index as i64)
+                        .arg("to", drag.to as i64),
+                );
+                crate::log!("tabs", "moved pill {} to {}", drag.index, drag.to);
+            } else {
+                header.refresh(&ui);
+            }
+        });
+    }
+
+    fn drag_cancel(self: &Rc<Self>) {
+        self.drag.set(None);
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(header) = weak.upgrade()
+                && let Some(ui) = header.window_ui()
+            {
+                header.refresh(&ui);
+            }
+        });
+    }
+
+    /// The ☰ menu, made new each time.
+    pub fn open_menu(self: &Rc<Self>) -> gtk::Popover {
+        let popover = gtk::Popover::new();
+        let Some(ui) = self.window_ui() else {
+            return popover;
+        };
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        menu.add_css_class("gl-menu");
+        let config = ui.state().config();
+
+        menu.append(&heading("Gimbal Terminal"));
+        for (label, command) in [
+            ("New Tab", "tab.new"),
+            ("New Pane", "split.new-tile"),
+            ("New Window", "window.new"),
+            ("Close", "tab.close"),
+        ] {
+            menu.append(&self.menu_item(&ui, label, command, &popover));
+        }
+
+        menu.append(&rule());
+        menu.append(&heading("Edit"));
+        menu.append(&self.menu_item(&ui, "Copy", "terminal.copy", &popover));
+        menu.append(&self.menu_item(&ui, "Paste", "terminal.paste", &popover));
+
+        menu.append(&rule());
+        menu.append(&heading("View"));
+        let reading = match config.reading_colors.as_str() {
+            READING_GRAY => "Light on Gray",
+            READING_PAPER => "Dark on White",
+            _ => "Theme",
+        };
+        menu.append(&self.menu_invocation(
+            &ui,
+            &format!("Reading Colours: {reading}"),
+            Invocation::new("view.reading-colors-next"),
+            &popover,
+            None,
+        ));
+        drop(config);
+
+        menu.append(&rule());
+        menu.append(&heading("Split"));
+        for (label, command) in [
+            ("Split View", "group.split"),
+            ("Add Column", "split.add-column"),
+            ("Move to Own Tab", "split.move-to-own-tab"),
+            ("Focus Left", "split.focus-left"),
+            ("Focus Right", "split.focus-right"),
+            ("Focus Up", "split.focus-up"),
+            ("Focus Down", "split.focus-down"),
+            ("Move Pane Left", "split.move-tile-left"),
+            ("Move Pane Right", "split.move-tile-right"),
+            ("Move Pane Up", "split.move-tile-up"),
+            ("Move Pane Down", "split.move-tile-down"),
+        ] {
+            menu.append(&self.menu_item(&ui, label, command, &popover));
+        }
+
+        menu.append(&rule());
+        menu.append(&self.menu_item(&ui, "Settings…", "app.settings", &popover));
+        menu.append(&self.menu_item(&ui, "Quit", "app.quit", &popover));
+
+        // The whole menu scrolls inside the window: at scale 2.00 and text
+        // 2.00 its rows are far taller than a screen.
+        let menu_scroller = gtk::ScrolledWindow::new();
+        menu_scroller.add_css_class("gl-menu-scroll");
+        menu_scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        menu_scroller.set_propagate_natural_height(true);
+        menu_scroller.set_propagate_natural_width(true);
+        menu_scroller.set_max_content_height(css::menu_panel_height(
+            ui.gtk_window().height(),
+            ui.state().scale(),
+        ));
+        menu_scroller.set_child(Some(&menu));
+        popover.set_child(Some(&menu_scroller));
+        ui.pop_up(&popover, &self.menu_button);
+        popover
+    }
+}
+
+/// One −/value/+ row for the Settings Appearance page. The buttons dispatch
+/// the named commands; the percentage resets its setting to 100 %.
+pub(crate) fn size_row(ui: &Rc<TerminalWindow>, kind: SizeKind) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    row.add_css_class("gl-size-row");
+
+    let name = gtk::Label::new(Some(kind.label()));
+    name.add_css_class("gl-size-name");
+    name.set_xalign(0.0);
+    row.append(&name);
+
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    row.append(&spacer);
+
+    let minus = size_button("−", &format!("Smaller {}", kind.label()));
+    let value = gtk::Button::with_label(&size_percent(kind.value(ui)));
+    value.add_css_class("gl-size-value");
+    value.set_tooltip_text(Some(&format!("Reset {} to 100 %", kind.label())));
+    value.update_property(&[gtk::accessible::Property::Label(&format!(
+        "Reset {} to 100 percent",
+        kind.label()
+    ))]);
+    let plus = size_button("+", &format!("Larger {}", kind.label()));
+    let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    group.add_css_class("gl-size-group");
+    group.set_halign(gtk::Align::End);
+    group.append(&minus);
+    group.append(&value);
+    group.append(&plus);
+    row.append(&group);
+
+    for (button, command) in [(&minus, kind.smaller()), (&plus, kind.larger())] {
+        let weak = Rc::downgrade(ui);
+        let value = value.clone();
+        button.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            ui.state().dispatch(Caller::Ui, Invocation::new(command));
+            value.set_label(&size_percent(kind.value(&ui)));
+        });
+    }
+    let weak = Rc::downgrade(ui);
+    let value_label = value.clone();
+    value.connect_clicked(move |_| {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        ui.state()
+            .dispatch(Caller::Ui, Invocation::new(kind.reset()));
+        value_label.set_label(&size_percent(kind.value(&ui)));
+    });
+    row
+}
+
+/// The Pane Gap row: the same −/value/+ shape as the size rows, in px.
+/// The value resets to 16 px, and the menu stays open while stepping.
+pub(crate) fn gap_row(ui: &Rc<TerminalWindow>) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    row.add_css_class("gl-size-row");
+
+    let name = gtk::Label::new(Some("Pane Gap"));
+    name.add_css_class("gl-size-name");
+    name.set_xalign(0.0);
+    row.append(&name);
+
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    row.append(&spacer);
+
+    let minus = size_button("−", "Smaller Pane Gap");
+    let value = gtk::Button::with_label(&format!("{} px", ui.state().split_gap()));
+    value.add_css_class("gl-size-value");
+    value.set_tooltip_text(Some("Reset Pane Gap to 16 px"));
+    value.update_property(&[gtk::accessible::Property::Label(
+        "Reset Pane Gap to 16 pixels",
+    )]);
+    let plus = size_button("+", "Larger Pane Gap");
+    let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    group.add_css_class("gl-size-group");
+    group.set_halign(gtk::Align::End);
+    group.append(&minus);
+    group.append(&value);
+    group.append(&plus);
+    row.append(&group);
+
+    for (button, command) in [
+        (&minus, "view.split-gap-smaller"),
+        (&plus, "view.split-gap-larger"),
+    ] {
+        let weak = Rc::downgrade(ui);
+        let value = value.clone();
+        button.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            ui.state().dispatch(Caller::Ui, Invocation::new(command));
+            value.set_label(&format!("{} px", ui.state().split_gap()));
+        });
+    }
+    let weak = Rc::downgrade(ui);
+    let value_label = value.clone();
+    value.connect_clicked(move |_| {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        ui.state()
+            .dispatch(Caller::Ui, Invocation::new("view.split-gap-reset"));
+        value_label.set_label(&format!("{} px", ui.state().split_gap()));
+    });
+    row
+}
+
+/// The Opacity row: a 50–100 % scale in 5 % steps. Moving it previews the
+/// new translucency in every window at once; the value is persisted once the
+/// movement settles, through `view.set-opacity` (5 % steps, the config's
+/// range). A menu that closes mid-drag still saves the last value.
+pub(crate) fn opacity_row(ui: &Rc<TerminalWindow>) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    row.add_css_class("gl-opacity-row");
+
+    let name = gtk::Label::new(Some("Opacity"));
+    name.add_css_class("gl-size-name");
+    name.set_xalign(0.0);
+    row.append(&name);
+
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    row.append(&spacer);
+
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 50.0, 100.0, 5.0);
+    scale.add_css_class("gl-opacity-scale");
+    scale.set_draw_value(true);
+    scale.set_value_pos(gtk::PositionType::Right);
+    scale.set_digits(0);
+    scale.set_format_value_func(|_, value| format!("{value:.0} %"));
+    scale.set_size_request(scaled(200.0, ui.state().scale()), -1);
+    scale.set_value((ui.state().opacity() * 100.0).round());
+    scale.set_tooltip_text(Some("Window opacity"));
+    scale.update_property(&[gtk::accessible::Property::Label("Opacity")]);
+    row.append(&scale);
+
+    let weak = Rc::downgrade(ui);
+    scale.connect_value_changed(move |scale| {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let value = scale.value().round() / 100.0;
+        ui.state().preview_opacity(value);
+        // Only the last change of a drag persists: an earlier timeout
+        // sees a different slider value and does nothing.
+        let scale = scale.clone();
+        let weak = Rc::downgrade(&ui);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if (scale.value().round() / 100.0 - value).abs() > f64::EPSILON {
+                return;
+            }
+            ui.state().dispatch(
+                Caller::Ui,
+                Invocation::new("view.set-opacity").arg("value", value),
+            );
+        });
+    });
+
+    row
+}
+
+impl Header {
+    fn menu_item(
+        self: &Rc<Self>,
+        ui: &Rc<TerminalWindow>,
+        label: &str,
+        command: &str,
+        popover: &gtk::Popover,
+    ) -> gtk::Button {
+        let hint = ui
+            .state()
+            .config()
+            .accelerator(command)
+            .map(|accelerator| accelerator_label(&accelerator));
+        self.menu_invocation(ui, label, Invocation::new(command), popover, hint)
+    }
+
+    fn menu_invocation(
+        self: &Rc<Self>,
+        ui: &Rc<TerminalWindow>,
+        label: &str,
+        invocation: Invocation,
+        popover: &gtk::Popover,
+        hint: Option<String>,
+    ) -> gtk::Button {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let text = gtk::Label::builder()
+            .label(label)
+            .xalign(0.0)
+            .ellipsize(pango::EllipsizeMode::End)
+            .max_width_chars(24)
+            .build();
+        row.append(&text);
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        row.append(&spacer);
+        if let Some(hint) = hint {
+            let hint = gtk::Label::new(Some(&hint));
+            hint.add_css_class("gl-menu-accelerator");
+            row.append(&hint);
+        }
+        let button = gtk::Button::new();
+        button.add_css_class("gl-menu-item");
+        button.set_child(Some(&row));
+        button.set_hexpand(true);
+        button.set_tooltip_text(Some(label));
+        let state = ui.state().clone();
+        let popover = popover.clone();
+        button.connect_clicked(move |_| {
+            popover.popdown();
+            state.dispatch(Caller::Ui, invocation.clone());
+        });
+        button
+    }
+
+    /// Rebuild both window-button groups from the desktop's layout, the
+    /// compositor's capabilities and the window's own state.
+    fn rebuild_window_buttons(self: &Rc<Self>, ui: &Rc<TerminalWindow>) {
+        self.clear_window_buttons();
+        if !ui.shows_gimbal_window_buttons() {
+            self.win_button_total.set(0);
+            log::write_line(
+                "header",
+                format_args!("window buttons: none (the desktop draws the bar)"),
+                true,
+            );
+            self.refresh(ui);
+            return;
+        }
+        let window = ui.gtk_window().clone();
+        let layout = gtk::Settings::default()
+            .and_then(|settings| settings.gtk_decoration_layout())
+            .map(|layout| layout.to_string());
+        // `None` until GDK has a surface with a configure, and an empty set
+        // means the compositor said nothing: both trust the layout.
+        let caps = window
+            .surface()
+            .and_then(|surface| surface.downcast::<gdk::Toplevel>().ok())
+            .map(|toplevel| toplevel.capabilities())
+            .filter(|caps| !caps.is_empty());
+        let (left, right) = platform::window_buttons(
+            layout.as_deref(),
+            caps,
+            window.is_resizable(),
+            window.is_deletable(),
+            platform::controls_here().float == platform::FloatAction::NiriToggle,
+        );
+        self.clear_window_buttons();
+        let maximized = window.is_maximized();
+        let total = left.len() + right.len();
+        for (group, buttons, left) in [
+            (&self.win_left, left, true),
+            (&self.win_right, right, false),
+        ] {
+            for button in buttons {
+                let widget = self.make_window_button(window.upcast_ref(), button, maximized);
+                if left {
+                    widget.add_css_class("left");
+                }
+                group.append(&widget);
+            }
+        }
+        self.win_button_total.set(total);
+        log::write_line(
+            "header",
+            format_args!(
+                "window buttons: {} left, {} right (layout {layout:?}, caps {caps:?})",
+                self.win_left.observe_children().n_items(),
+                self.win_right.observe_children().n_items()
+            ),
+            true,
+        );
+        self.refresh(ui);
+    }
+
+    fn clear_window_buttons(&self) {
+        for group in [&self.win_left, &self.win_right] {
+            while let Some(child) = group.first_child() {
+                group.remove(&child);
+            }
+        }
+        self.win_maximize.borrow_mut().clear();
+    }
+
+    fn make_window_button(
+        self: &Rc<Self>,
+        window: &gtk::Window,
+        kind: platform::WindowButton,
+        maximized: bool,
+    ) -> gtk::Button {
+        match kind {
+            platform::WindowButton::Minimize => {
+                let window = window.clone();
+                let button = icon_button("window-minimize-symbolic", "winbtn");
+                button.set_tooltip_text(Some("Minimize"));
+                button.update_property(&[gtk::accessible::Property::Label("Minimize")]);
+                button.connect_clicked(move |_| window.minimize());
+                button
+            }
+            platform::WindowButton::Maximize => {
+                let (button, image) = self.maximize_button(maximized);
+                let window = window.clone();
+                button.connect_clicked(move |_| {
+                    platform::toggle_float(&window, platform::FloatAction::Maximize);
+                });
+                self.win_maximize.borrow_mut().push((button.clone(), image));
+                button
+            }
+            platform::WindowButton::Float => {
+                let window = window.clone();
+                let button = icons::button(MockupIcon::Float);
+                button.add_css_class("winbtn");
+                button.add_css_class("float");
+                button.set_valign(gtk::Align::Center);
+                button.set_tooltip_text(Some("Toggle Floating"));
+                button.update_property(&[gtk::accessible::Property::Label("Toggle Floating")]);
+                button.connect_clicked(move |_| {
+                    platform::toggle_float(&window, platform::controls_here().float);
+                });
+                button
+            }
+            platform::WindowButton::Close => {
+                let window = window.clone();
+                let button = icons::button(MockupIcon::Close);
+                button.add_css_class("winbtn");
+                button.add_css_class("close");
+                button.set_valign(gtk::Align::Center);
+                button.set_tooltip_text(Some("Close"));
+                button.update_property(&[gtk::accessible::Property::Label("Close")]);
+                button.connect_clicked(move |_| window.close());
+                button
+            }
+        }
+    }
+
+    /// The Maximize button's two states. The Float glyph is the familiar
+    /// two-window restore mark; the Maximize glyph is one window.
+    fn maximize_button(&self, maximized: bool) -> (gtk::Button, gtk::Image) {
+        let (icon, class, label) = maximize_face(maximized);
+        let button = icons::button(icon);
+        button.add_css_class("winbtn");
+        button.add_css_class(class);
+        button.set_valign(gtk::Align::Center);
+        button.set_tooltip_text(Some(label));
+        button.update_property(&[gtk::accessible::Property::Label(label)]);
+        let image = button
+            .child()
+            .and_then(|child| child.downcast::<gtk::Image>().ok())
+            .expect("an icon button's child is its image");
+        (button, image)
+    }
+
+    /// Swap Maximize/Restore in place: a rebuild from inside the clicked
+    /// button's own handler would destroy it mid-signal.
+    fn sync_maximize_glyph(&self, maximized: bool) {
+        let (icon, class, label) = maximize_face(maximized);
+        for (button, image) in self.win_maximize.borrow().iter() {
+            image.set_paintable(Some(&icons::svg(icon)));
+            button.remove_css_class("float");
+            button.remove_css_class("maximize");
+            button.add_css_class(class);
+            button.set_tooltip_text(Some(label));
+            button.update_property(&[gtk::accessible::Property::Label(label)]);
+        }
+    }
+
+    /// The button glyphs depend on capabilities, which arrive with the
+    /// surface's first configure, and on the desktop's layout, which can
+    /// change live.
+    fn watch(self: &Rc<Self>, ui: &Rc<TerminalWindow>) {
+        let window = ui.gtk_window().clone();
+        let header = Rc::downgrade(self);
+        let weak_ui = Rc::downgrade(ui);
+        window.connect_realize(move |window| {
+            let header = header.upgrade();
+            let ui = weak_ui.upgrade();
+            let (Some(header), Some(ui)) = (header, ui) else {
+                return;
+            };
+            if let Some(toplevel) = window
+                .surface()
+                .and_then(|surface| surface.downcast::<gdk::Toplevel>().ok())
+            {
+                let header = Rc::downgrade(&header);
+                let weak_ui = Rc::downgrade(&ui);
+                toplevel.connect_capabilities_notify(move |_| {
+                    if let (Some(header), Some(ui)) = (header.upgrade(), weak_ui.upgrade()) {
+                        header.rebuild_window_buttons(&ui);
+                    }
+                });
+            }
+            header.rebuild_window_buttons(&ui);
+        });
+
+        if let Some(settings) = gtk::Settings::default() {
+            let header = Rc::downgrade(self);
+            let weak_ui = Rc::downgrade(ui);
+            settings.connect_gtk_decoration_layout_notify(move |_| {
+                if let (Some(header), Some(ui)) = (header.upgrade(), weak_ui.upgrade()) {
+                    header.rebuild_window_buttons(&ui);
+                }
+            });
+        }
+
+        let header = Rc::downgrade(self);
+        window.connect_maximized_notify(move |window| {
+            if let Some(header) = header.upgrade() {
+                header.sync_maximize_glyph(window.is_maximized());
+            }
+        });
+    }
+}
+
+/// A tab's or a pane's name.
+pub(crate) fn tab_content(title: &str, max_chars: i32) -> gtk::Label {
+    let label = gtk::Label::builder()
+        .label(css::tab_title(title, max_chars))
+        .ellipsize(pango::EllipsizeMode::End)
+        .max_width_chars(max_chars)
+        .build();
+    label.set_valign(gtk::Align::Center);
+    label
+}
+
+fn set_slide(widget: &gtk::Widget, offset: f64) {
+    widget.remove_css_class("slide-left");
+    widget.remove_css_class("slide-right");
+    if offset < 0.0 {
+        widget.add_css_class("slide-left");
+    } else if offset > 0.0 {
+        widget.add_css_class("slide-right");
+    }
+}
+
+fn pointer_pos(gesture: &gtk::GestureDrag) -> Option<(f64, f64)> {
+    gesture.last_event(None)?.position()
+}
+
+fn maximize_face(maximized: bool) -> (MockupIcon, &'static str, &'static str) {
+    if maximized {
+        (MockupIcon::Float, "float", "Restore")
+    } else {
+        (MockupIcon::Maximize, "maximize", "Maximize")
+    }
+}
+
+fn icon_button(icon_name: &str, extra: &str) -> gtk::Button {
+    let button = gtk::Button::new();
+    button.set_focus_on_click(false);
+    button.add_css_class("gl-icon-button");
+    if !extra.is_empty() {
+        button.add_css_class(extra);
+    }
+    button.set_child(Some(&gtk::Image::from_icon_name(icon_name)));
+    button
+}
+
+/// A compact − or + button in a menu size row.
+fn size_button(label: &str, tooltip: &str) -> gtk::Button {
+    let button = gtk::Button::with_label(label);
+    button.add_css_class("gl-size-button");
+    button.set_tooltip_text(Some(tooltip));
+    button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
+    button
+}
+
+fn heading(text: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.add_css_class("gl-menu-item");
+    label.set_xalign(0.0);
+    label
+}
+
+fn rule() -> gtk::Box {
+    let line = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    line.add_css_class("gl-rule");
+    line.set_margin_top(scaled(GAP_S, 1.0));
+    line.set_margin_bottom(scaled(GAP_S, 1.0));
+    line
+}
+
+/// `app.quit` → `Ctrl+Q` for the menu's right-hand column.
+pub fn accelerator_label(accelerator: &str) -> String {
+    let mut text = accelerator.to_string();
+    for (from, to) in [
+        ("<Control>", "Ctrl+"),
+        ("<Shift>", "Shift+"),
+        ("<Alt>", "Alt+"),
+        ("<Super>", "Super+"),
+    ] {
+        text = text.replace(from, to);
+    }
+    text.split('+')
+        .map(|part| match part {
+            "plus" => "+".to_string(),
+            "minus" => "−".to_string(),
+            "equal" => "=".to_string(),
+            "KP_Add" => "+".to_string(),
+            "KP_Subtract" => "−".to_string(),
+            "Page_Up" => "PgUp".to_string(),
+            "Page_Down" => "PgDn".to_string(),
+            "Return" | "KP_Enter" => "Enter".to_string(),
+            "comma" => ",".to_string(),
+            "period" => ".".to_string(),
+            _ => match part.chars().next() {
+                None => String::new(),
+                Some(first) => first.to_uppercase().collect::<String>() + &part[first.len_utf8()..],
+            },
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::look::tokens::ICON_HEADER_SMALL;
+
+    #[test]
+    fn accelerators_read_like_gnome() {
+        assert_eq!(accelerator_label("<Control>q"), "Ctrl+Q");
+        assert_eq!(accelerator_label("<Control>plus"), "Ctrl++");
+        assert_eq!(accelerator_label("<Control>minus"), "Ctrl+−");
+        assert_eq!(accelerator_label("<Control>equal"), "Ctrl+=");
+        assert_eq!(accelerator_label("<Control>KP_Add"), "Ctrl++");
+        assert_eq!(accelerator_label("<Control>Page_Up"), "Ctrl+PgUp");
+        assert_eq!(accelerator_label("<Control>Page_Down"), "Ctrl+PgDn");
+        assert_eq!(accelerator_label("<Control>comma"), "Ctrl+,");
+        assert_eq!(accelerator_label("<Control><Shift>s"), "Ctrl+Shift+S");
+        assert_eq!(accelerator_label("<Alt>F4"), "Alt+F4");
+        assert_eq!(
+            accelerator_label("<Control><Shift>Return"),
+            "Ctrl+Shift+Enter"
+        );
+    }
+
+    #[test]
+    fn the_motion_setting_is_the_shared_one() {
+        assert_eq!(crate::look::motion::ms(200), 300);
+        assert_eq!(ICON_HEADER_SMALL, 24.0);
+    }
+
+    #[test]
+    fn size_percentages_read_like_the_menu() {
+        assert_eq!(size_percent(1.0), "100 %");
+        assert_eq!(size_percent(2.0), "200 %");
+        assert_eq!(size_percent(0.75), "75 %");
+        assert_eq!(size_percent(1.3), "130 %");
+    }
+}

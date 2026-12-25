@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "gterm-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "gimbal-terminal"
+path = "src/main.rs"
+
+[dependencies]
+gtk.workspace = true
+adw.workspace = true
+gio.workspace = true
+sourceview5.workspace = true
+gdk4-wayland.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+async-channel.workspace = true
+gterm-core.workspace = true
+gterm-engine.workspace = true
+
+[lints]
+workspace = true
