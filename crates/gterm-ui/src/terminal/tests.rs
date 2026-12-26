@@ -186,6 +186,8 @@ impl Rig {
 
     /// A point on a character: the left part of its cell.
     fn on(&self, block: usize, row: usize, column: usize) -> (f64, f64) {
+        // What a command wrote gets its place with the next frame.
+        self.tile.output.arrange();
         self.tile.point_on(block, row, column)
     }
 
@@ -531,7 +533,7 @@ fn a_job_in_the_background_gets_a_block_that_grows() {
     wait("the whole block", || {
         rig.blocks()
             .last()
-            .is_some_and(|block| block.1.ends_with("50"))
+            .is_some_and(|block| block.1.ends_with("\n50")) // "[1] 12350" is its number
     });
     let last = rig.with(|session| session.blocks().last().map(|block| block.kind));
     assert_eq!(last, Some(Kind::Note));
