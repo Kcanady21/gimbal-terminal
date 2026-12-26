@@ -1,5 +1,8 @@
 # Gimbal Terminal 0.1.0, the first release (Dec 25, 2026)
 
+Tag `v0.1.0` at `abf0200`, gimbal-nix main = stable = `2474431`, package cache `6a23d71`. With it Gimbal Manager 0.79.2
+(`049f968`).
+
 Kyle: "We don't need to replace ghostty right now, we just need to release the current version, add it to the app
 launcher, and set it as the default terminal for now so I can test it. Ghostty stays until I'm comfortable with
 the new terminal."
@@ -56,6 +59,8 @@ All of it is in gimbal-nix, `desktop/terminal.nix`. This app only has to be inst
   box, repeated letters in a program); a crash; logging out with the terminal open (1.2 s).
 - **134 new tabs** with T held for 3 to 100 ms: "tttt" in 9 with the old hold-a-key service, in none with the new one.
 
+- **Kyle's whole system** built with it, and all 27 gimbal-nix checks passed. With a copy of Kyle's own shortcuts,
+  Alt+T is the new one, and what Kyle had changed stays.
 - **As fast as before:** a full 200x60 screen that changes completely in 2.2 to 2.3 ms, the shell after 0.13 to
   0.17 s, 65 MB for one window. Measured in turns with M5's package.
 
