@@ -2,7 +2,9 @@
 
 Gimbal Terminal is Gimbal OS's terminal, in Rust on GTK4 + libadwaita, for
 Wayland. Each command's output is a block of its own, under a command box that
-is a real editor. Kyle owns it and approves every change. Read
+is a real editor. Since 0.1.0 it is the default terminal, for Kyle to try, with
+Ghostty beside it (gimbal-nix, `desktop/terminal.nix`). Kyle owns it and approves
+every change. Read
 `../gimbal-terminal-prompts/SCOPE.md` for the settled decisions, the brief you
 were given, and the newest file in `docs/notes/` before writing code.
 
@@ -70,11 +72,14 @@ desktop's own display.**
   Nothing else may be downloaded.
 - The app, only with `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and
   `XDG_DATA_HOME` in a folder of your own under `/tmp/gimbal-terminal-*`, and
-  stopped by its PID. If Kyle's is running (`pgrep -a gimbal-terminal`), a plain
-  start opens a window in it: don't start one then. Never use
+  stopped by its PID. If Kyle's is running, a plain start opens a window in it:
+  don't start one then. Look with `pgrep -a gimbal-termina`, without the last
+  letter: the installed one is called `.gimbal-termina`. Never use
   `dbus-run-session`.
 - Live runs with typed keys are Claude's, with
-  `../gimbal-terminal-prompts/live-tools`, on a private display.
+  `../gimbal-terminal-prompts/live-tools`, on a private display. The whole desktop
+  with a login, the launcher and Noctalia is gimbal-nix's
+  `checks/default-terminal.nix`, in a virtual machine.
 
 ## What you must never do
 
