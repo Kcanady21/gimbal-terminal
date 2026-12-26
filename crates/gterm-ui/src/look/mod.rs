@@ -48,11 +48,28 @@ pub struct Look {
     scheme_callback: RefCell<Option<SchemeCallback>>,
 }
 
+/// Have GTK draw letters as they are, without fitting them to the pixels ("hinting").
+///
+/// With that, FreeType makes the capitals of the desktop's font 13 pixels high instead
+/// of 11.8. But GTK 4.24.1 goes by the height without it, for the picture it keeps of a
+/// letter (`gskgpucachedglyph.c:187`, with cairo's `cairo-ft-font.c:3290`) and for what
+/// it paints anew after a change (`gskprivate.c:140`): T, E and F lost their top row,
+/// and 0 was open at the top. Making only the picture larger leaves dots behind.
+pub fn whole_letters(settings: &gtk::Settings) {
+    settings.set_gtk_font_rendering(gtk::FontRendering::Manual);
+    settings.set_gtk_xft_antialias(1);
+    settings.set_gtk_xft_hinting(0);
+    settings.set_gtk_hint_font_metrics(false);
+}
+
 impl Look {
     /// Install the one stylesheet provider for the display, start the theme
     /// monitor and build the first syntax scheme. Call once per process,
     /// before the first window.
     pub fn new(config: &gterm_core::config::Config) -> Rc<Self> {
+        if let Some(settings) = gtk::Settings::default() {
+            whole_letters(&settings);
+        }
         let scale = config.scale;
         let ui_text_size = config.ui_text_size;
         let opacity = config.opacity;

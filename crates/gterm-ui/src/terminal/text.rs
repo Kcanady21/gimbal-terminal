@@ -481,6 +481,50 @@ mod tests {
         assert!(kind.shape(&plain("     ")).is_empty(), "nothing to draw");
     }
 
+    /// The ink of a T, row by row and column by column, and where GTK thinks it starts.
+    fn drawn(kind: &Type, bold: bool, renderer: &gsk::GLRenderer) -> (Vec<Vec<f32>>, f32) {
+        let piece = kind.shape_plain("T", usize::from(bold)).expect("a letter");
+        let at = graphene::Point::new(0.0, kind.baseline);
+        let white = gdk::RGBA::WHITE;
+        let node = gsk::TextNode::new(&piece.font, &piece.glyphs, &white, &at).expect("ink");
+        let (wide, high) = (kind.cell_width as usize, kind.cell_height as usize);
+        let view = graphene::Rect::new(0.0, 0.0, wide as f32, high as f32);
+        let picture = renderer.render_texture(&node, Some(&view));
+        let mut bytes = vec![0; wide * high * 4];
+        picture.download(&mut bytes, wide * 4);
+        let ink = |pixel: &[u8]| f32::from(pixel[3]) / 255.0;
+        let rows = bytes.chunks(wide * 4);
+        let rows = rows.map(|row| row.chunks(4).map(ink).collect());
+        (rows.collect(), node.bounds().y())
+    }
+
+    /// `look::whole_letters` says why this needs a test.
+    #[gtk::test]
+    fn a_letter_has_its_top_row() {
+        crate::look::whole_letters(&gtk::Settings::default().expect("a display"));
+        let label = label();
+        let kind = Type::of(&label);
+        let renderer = gsk::GLRenderer::new();
+        renderer
+            .realize_for_display(&label.display())
+            .expect("OpenGL");
+        for bold in [false, true] {
+            let (rows, top) = drawn(&kind, bold, &renderer);
+            // In most of its columns a T has only its bar.
+            let mut columns: Vec<f32> = (0..rows[0].len())
+                .map(|column| rows.iter().map(|row| row[column]).sum())
+                .filter(|ink| *ink > 0.1)
+                .collect();
+            columns.sort_by(f32::total_cmp);
+            let bar = columns[columns.len() / 2];
+            assert!(bar > 0.9, "bold {bold}: the bar has {bar} of a pixel");
+            // What is above would stay when the letter goes.
+            let above = rows[..top as usize].iter().flatten().sum::<f32>();
+            assert_eq!(above, 0.0, "bold {bold}: ink above {top}");
+        }
+        renderer.unrealize();
+    }
+
     #[gtk::test]
     fn signs_go_through_the_font_for_its_ligatures() {
         assert!(may_join("a -> b") && may_join("!="));
